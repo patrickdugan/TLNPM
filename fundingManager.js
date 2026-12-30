@@ -2,74 +2,148 @@
 'use strict';
 
 /**
- * Very simple wallet-level funding manager.
- * Tracks LTC "credits" and optional contract-size reservations.
- *
- * You can later swap this to UTXO-level tracking.
+ * Wallet-level funding manager.
+ * Tracks LTC "credits" and optional contract-size reservations using exact
+ * 8-decimal scaled integer arithmetic (satoshis) to avoid float drift and
+ * negative/NaN accounting bypasses.
  */
+
+const SCALE = 100_000_000n;
+const DANGEROUS_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function toScaledUnits(value, label) {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+    throw new RangeError(`Invalid ${label}: must be a finite non-negative number`);
+  }
+  const fixed = value.toFixed(8);
+  const dot = fixed.indexOf('.');
+  const whole = fixed.slice(0, dot);
+  const frac = fixed.slice(dot + 1);
+  return BigInt(whole) * SCALE + BigInt(frac);
+}
+
+function fromScaledUnits(units) {
+  return Number(units) / Number(SCALE);
+}
+
+function parseContractId(idRaw) {
+  if (typeof idRaw === 'string' && DANGEROUS_KEYS.has(idRaw)) {
+    throw new RangeError(`Invalid contractId: ${idRaw}`);
+  }
+  const id = typeof idRaw === 'number' ? idRaw : Number(idRaw);
+  if (!Number.isInteger(id) || id < 0) {
+    throw new RangeError(`Invalid contractId: ${idRaw}`);
+  }
+  return id;
+}
+
+function normalizeRequest(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) {
+    throw new RangeError('Funding request must be an object');
+  }
+  const rawLtc = request.ltc === undefined ? 0 : request.ltc;
+  const ltcUnits = toScaledUnits(rawLtc, 'ltc');
+
+  const contractUnits = [];
+  const contracts = request.contracts;
+  if (contracts !== undefined && contracts !== null) {
+    if (typeof contracts !== 'object' || Array.isArray(contracts)) {
+      throw new RangeError('contracts must be a plain object');
+    }
+    for (const [idStr, size] of Object.entries(contracts)) {
+      const id = parseContractId(idStr);
+      const units = toScaledUnits(size, `contract[${idStr}] size`);
+      contractUnits.push([id, units]);
+    }
+  }
+  return { ltcUnits, contractUnits };
+}
 
 class FundingManager {
   constructor() {
     this._seq = 0;
-    this._locks = new Map(); // lockId -> { ltc, contracts: { [id]: size } }
+    this._locks = new Map(); // lockId -> { ltcUnits: bigint, contractUnits: Array<[number, bigint]> }
 
-    this._confirmedLtc = 0;   // from wallet scan
-    this._reservedLtc  = 0;
+    this._confirmedLtcUnits = 0n;   // from wallet scan
+    this._reservedLtcUnits  = 0n;
 
     // optional per-contract notional/margin caps
-    this._confirmedContracts = new Map(); // id -> available size
-    this._reservedContracts  = new Map();
+    this._confirmedContracts = new Map(); // id -> bigint units
+    this._reservedContracts  = new Map(); // id -> bigint units
   }
 
   /* ——— sync from wallet listener ——— */
 
   setConfirmedLtc(amount) {
-    this._confirmedLtc = Number(amount) || 0;
+    this._confirmedLtcUnits = toScaledUnits(amount, 'confirmedLtc');
   }
 
   setContractCapacity(contractId, size) {
-    this._confirmedContracts.set(contractId, Number(size) || 0);
+    const id = parseContractId(contractId);
+    this._confirmedContracts.set(id, toScaledUnits(size, 'contract capacity'));
   }
 
   /* ——— derived "available" ——— */
 
   get availableLtc() {
-    return this._confirmedLtc - this._reservedLtc;
+    const avail = this._confirmedLtcUnits - this._reservedLtcUnits;
+    return fromScaledUnits(avail > 0n ? avail : 0n);
   }
 
   getAvailableContract(contractId) {
-    const have = this._confirmedContracts.get(contractId) || 0;
-    const res  = this._reservedContracts.get(contractId) || 0;
-    return have - res;
+    const id = parseContractId(contractId);
+    const have = this._confirmedContracts.get(id) || 0n;
+    const res  = this._reservedContracts.get(id) || 0n;
+    const avail = have - res;
+    return fromScaledUnits(avail > 0n ? avail : 0n);
   }
 
   /* ——— core operations ——— */
 
-  canAfford({ ltc = 0, contracts = {} }) {
-    if (this.availableLtc < ltc) return false;
+  _canAffordNormalized({ ltcUnits, contractUnits }) {
+    if (this._confirmedLtcUnits - this._reservedLtcUnits < ltcUnits) {
+      return false;
+    }
 
-    for (const [idStr, size] of Object.entries(contracts || {})) {
-      const id = Number(idStr);
-      if (this.getAvailableContract(id) < size) return false;
+    for (const [id, units] of contractUnits) {
+      const have = this._confirmedContracts.get(id) || 0n;
+      const res  = this._reservedContracts.get(id) || 0n;
+      if (have - res < units) return false;
     }
     return true;
   }
 
-  reserve({ ltc = 0, contracts = {} }) {
-    if (!this.canAfford({ ltc, contracts })) return null;
+  canAfford(request = {}) {
+    let normalized;
+    try {
+      normalized = normalizeRequest(request);
+    } catch {
+      return false;
+    }
+    return this._canAffordNormalized(normalized);
+  }
+
+  reserve(request = {}) {
+    let normalized;
+    try {
+      normalized = normalizeRequest(request);
+    } catch {
+      return null;
+    }
+    if (!this._canAffordNormalized(normalized)) return null;
 
     this._seq += 1;
     const lockId = `lock-${this._seq}`;
 
-    this._reservedLtc += ltc;
+    this._reservedLtcUnits += normalized.ltcUnits;
 
-    for (const [idStr, size] of Object.entries(contracts || {})) {
-      const id = Number(idStr);
-      const prev = this._reservedContracts.get(id) || 0;
-      this._reservedContracts.set(id, prev + Number(size || 0));
+    for (const [id, units] of normalized.contractUnits) {
+      const prev = this._reservedContracts.get(id) || 0n;
+      this._reservedContracts.set(id, prev + units);
     }
 
-    this._locks.set(lockId, { ltc, contracts });
+    // Store immutable snapshot so post-reserve mutation by caller cannot corrupt release/commit
+    this._locks.set(lockId, normalized);
     return lockId;
   }
 
@@ -79,18 +153,18 @@ class FundingManager {
 
     fn(lock);
 
-    // clean up if effectively zero
+    // clean up once applied
     this._locks.delete(lockId);
   }
 
   release(lockId) {
-    this._applyDelta(lockId, ({ ltc, contracts }) => {
-      this._reservedLtc -= ltc;
-      for (const [idStr, size] of Object.entries(contracts || {})) {
-        const id = Number(idStr);
-        const prev = this._reservedContracts.get(id) || 0;
-        const next = prev - Number(size || 0);
-        if (next <= 0) this._reservedContracts.delete(id);
+    this._applyDelta(lockId, ({ ltcUnits, contractUnits }) => {
+      const nextLtc = this._reservedLtcUnits - ltcUnits;
+      this._reservedLtcUnits = nextLtc > 0n ? nextLtc : 0n;
+      for (const [id, units] of contractUnits) {
+        const prev = this._reservedContracts.get(id) || 0n;
+        const next = prev - units;
+        if (next <= 0n) this._reservedContracts.delete(id);
         else this._reservedContracts.set(id, next);
       }
     });
@@ -98,19 +172,23 @@ class FundingManager {
 
   // called when walletListener tells us the funding tx has "consumed" funds
   commit(lockId, { extraFeeLtc = 0 } = {}) {
-    this._applyDelta(lockId, ({ ltc, contracts }) => {
+    const extraFeeUnits = toScaledUnits(extraFeeLtc, 'extraFeeLtc');
+    this._applyDelta(lockId, ({ ltcUnits, contractUnits }) => {
       // shift reserved -> confirmed spent
-      this._reservedLtc -= ltc;
-      this._confirmedLtc -= (ltc + extraFeeLtc);
+      const nextResLtc = this._reservedLtcUnits - ltcUnits;
+      this._reservedLtcUnits = nextResLtc > 0n ? nextResLtc : 0n;
 
-      for (const [idStr, size] of Object.entries(contracts || {})) {
-        const id = Number(idStr);
-        const prevConf = this._confirmedContracts.get(id) || 0;
-        this._confirmedContracts.set(id, prevConf - Number(size || 0));
+      const nextConfLtc = this._confirmedLtcUnits - (ltcUnits + extraFeeUnits);
+      this._confirmedLtcUnits = nextConfLtc > 0n ? nextConfLtc : 0n;
 
-        const prevRes = this._reservedContracts.get(id) || 0;
-        const nextRes = prevRes - Number(size || 0);
-        if (nextRes <= 0) this._reservedContracts.delete(id);
+      for (const [id, units] of contractUnits) {
+        const prevConf = this._confirmedContracts.get(id) || 0n;
+        const nextConf = prevConf - units;
+        this._confirmedContracts.set(id, nextConf > 0n ? nextConf : 0n);
+
+        const prevRes = this._reservedContracts.get(id) || 0n;
+        const nextRes = prevRes - units;
+        if (nextRes <= 0n) this._reservedContracts.delete(id);
         else this._reservedContracts.set(id, nextRes);
       }
     });

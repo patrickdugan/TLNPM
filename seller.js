@@ -1,9 +1,10 @@
 const litecore = require('bitcore-lib-ltc');
 const Encode = require('./tradelayer.js/src/txEncoder.js');
-const { buildLitecoinTransaction, buildTokenTradeTransaction, buildFuturesTransaction, getUTXOFromCommit,signPsbtRawTx } = require('./litecoreTxBuilder');
+const { buildLitecoinTransaction, buildTokenTradeTransaction, buildFuturesTransaction, getUTXOFromCommit, signPsbtRawTx } = require('./litecoreTxBuilder');
 const WalletListener = require('./tradelayer.js/src/walletInterface.js');
 const util = require('util');
 const BigNumber = require('bignumber.js');
+const { verifySellerPsbt, isEvenHex } = require('./psbtGuard');
 
 class SellSwapper {
     constructor(typeTrade, tradeInfo, sellerInfo, buyerInfo, client, socket,test,tradeUUID) {
@@ -16,22 +17,24 @@ class SellSwapper {
         this.socket = socket;
         this.client = client;
         this.test = test
-        this.multySigChannelData = null
+        this.multySigChannelData = null;
         this.tradeStartTime = Date.now();
-        this.tradeUUID = tradeUUID
+        this.tradeUUID = tradeUUID;
+        this._commitUtxo = null;
+        this._readyPromise = null;
+        this._readyTimeout = null;
+        this._terminated = false;
          // Promisify methods for the given client
         this.getRawTransactionAsync = util.promisify(this.client.getRawTransaction.bind(this.client));
         this.getBlockDataAsync = util.promisify(this.client.getBlock.bind(this.client));
         this.createRawTransactionAsync = util.promisify(this.client.createRawTransaction.bind(this.client));
         this.listUnspentAsync = util.promisify(this.client.cmd.bind(this.client, 'listunspent'));
         this.decoderawtransactionAsync = util.promisify(this.client.cmd.bind(this.client, 'decoderawtransaction'));
-        this.dumpprivkeyAsync = util.promisify(this.client.cmd.bind(this.client, 'dumpprivkey'));
         this.sendrawtransactionAsync = util.promisify(this.client.cmd.bind(this.client, 'sendrawtransaction'));
         this.validateAddress = util.promisify(this.client.cmd.bind(this.client, 'validateaddress'));
         this.getBlockCountAsync = util.promisify(this.client.cmd.bind(this.client, 'getblockcount'));
         this.addMultisigAddressAsync = util.promisify(this.client.cmd.bind(this.client, 'addmultisigaddress'));
         this.signrawtransactionwithwalletAsync = util.promisify(this.client.cmd.bind(this.client, 'signrawtransactionwithwallet'));
-        this.signrawtransactionwithkeyAsync = util.promisify(this.client.cmd.bind(this.client, 'signrawtransactionwithkey'));
 
         this.handleOnEvents();
         this.onReady();
@@ -44,11 +47,23 @@ class SellSwapper {
     }
 
     onReady() {
-        return new Promise((resolve, reject) => {
-            this.readyRes = resolve;
-            // If the readyRes is not called within 60 seconds, terminate the trade
-            setTimeout(() => this.terminateTrade('Undefined Error code 1'), 60000);
-        });
+        if (!this._readyPromise) {
+            this._readyPromise = new Promise((resolve) => {
+                this.readyRes = (res) => {
+                    if (this._readyTimeout) {
+                        clearTimeout(this._readyTimeout);
+                        this._readyTimeout = null;
+                    }
+                    resolve(res);
+                };
+                // If the readyRes is not called within 60 seconds, terminate the trade
+                this._readyTimeout = setTimeout(() => this.terminateTrade('Trade timed out'), 60000);
+                if (typeof this._readyTimeout.unref === 'function') {
+                    this._readyTimeout.unref();
+                }
+            });
+        }
+        return this._readyPromise;
     }
 
      async sendTxWithSpecRetry(rawTx) {
@@ -82,75 +97,102 @@ class SellSwapper {
 
 
     removePreviousListeners() {
-        // Correctly using template literals with backticks
-        this.socket.off(`${this.cpInfo.socketId}::swap`);
+        const eventName = `${this.cpInfo.socketId}::swap`;
+        if (this._swapHandler && typeof this.socket?.off === 'function') {
+            this.socket.off(eventName, this._swapHandler);
+            this._swapHandler = null;
+        } else if (typeof this.socket?.removeAllListeners === 'function') {
+            this.socket.removeAllListeners(eventName);
+        }
     }
 
     terminateTrade(reason){
+        if (this._terminated) return;
+        this._terminated = true;
+        if (this._readyTimeout) {
+            clearTimeout(this._readyTimeout);
+            this._readyTimeout = null;
+        }
         // Emit the TERMINATE_TRADE event to the socket
-        const eventData = {event:'TERMINATE_TRADE', socketId: this.myInfo.socketId, reason: reason};
-        const tag = `${this.myInfo.socketId}::swap`;  // Correct string concatenation
+        const eventData = { event: 'TERMINATE_TRADE', socketId: this.myInfo.socketId, tradeUUID: this.tradeUUID, reason };
+        const tag = `${this.myInfo.socketId}::swap`;
         this.socket.emit(tag, eventData);
-        this.removePreviousListeners(); 
+        this.removePreviousListeners();
+        if (typeof this.readyRes === 'function') {
+            this.readyRes({ error: reason });
+        }
     }
 
     handleOnEvents() {
-        this.removePreviousListeners()
+        this.removePreviousListeners();
         const eventName = `${this.buyerInfo.socketId}::swap`;
-        this.socket.on(eventName, async (eventData) => {
+        this._swapHandler = async (eventData) => {
+            if (!eventData || typeof eventData !== 'object') return;
             const { socketId, data } = eventData;
-            if (eventData.data?.tradeUUID && eventData.data.tradeUUID !== this.tradeUUID){
+            if (socketId !== this.buyerInfo?.socketId) {
+                return;
+            }
+            const incomingUuid = eventData.tradeUUID ?? eventData.data?.tradeUUID;
+            if (this.tradeUUID && incomingUuid !== undefined && incomingUuid !== this.tradeUUID) {
                 return;
             }
             switch (eventData.eventName) {
                 case 'BUYER:STEP2':
                     await this.onStep2(socketId, data);
                     break;
-                case 'BUYER:STEP4':
-                    await this.onStep4(socketId, data.psbtHex, data.commitTxId);
+                case 'BUYER:STEP4': {
+                    const psbtHex = data?.psbtHex ?? eventData.psbtHex;
+                    const commitTxId = data?.commitTxId ?? eventData.commitTxId;
+                    await this.onStep4(socketId, psbtHex, commitTxId);
                     break;
+                }
                 case 'BUYER:STEP6':
                     await this.onStep6(socketId, data);
                     break;
                 default:
                     break;
             }
-        });
+        };
+        this.socket.on(eventName, this._swapHandler);
     }
 
     async initTrade() {
         try {
             let pubKeys = [this.sellerInfo.keypair.pubkey, this.buyerInfo.keypair.pubkey];
-              if (this.typeTrade === 'SPOT' && 'propIdDesired' in this.tradeInfo.props){
+              if (this.typeTrade === 'SPOT' && this.tradeInfo?.props && 'propIdDesired' in this.tradeInfo.props){
                 let { propIdDesired, propIdForSale } = this.tradeInfo.props;
                 if(propIdDesired==0||propIdForSale==0){
                      pubKeys = [this.buyerInfo.keypair.pubkey,this.sellerInfo.keypair.pubkey];
                 }
               }
-            console.log('pubkeys for multisig '+JSON.stringify(pubKeys))
             const multisigAddress = await this.addMultisigAddressAsync(2, pubKeys);
-            this.multySigChannelData = multisigAddress
+            this.multySigChannelData = multisigAddress;
 
-            console.log('generating multisig in sell init '+JSON.stringify(multisigAddress))
             const validateMS = await this.validateAddress(multisigAddress.address.toString());
-            console.log('validated '+JSON.stringify(validateMS))
-            if (validateMS.error || !validateMS.isvalid) throw new Error(`Multisig address validation failed`);
+            if (!validateMS || validateMS.error || !validateMS.isvalid) throw new Error(`Multisig address validation failed`);
 
-            this.multySigChannelData = { address: multisigAddress.address.toString(), redeemScript: multisigAddress.redeemScript.toString(), scriptPubKey: validateMS.scriptPubKey };
-            console.log('checking this.multisig '+JSON.stringify(this.multySigChannelData))
-            console.log('my info socket id '+this.myInfo.socketId+' '+this.sellerInfo.socketId)
-            const swapEvent = { eventName: 'SELLER:STEP1', socketId: this.myInfo.socketId, data: this.multySigChannelData };
-            console.log('show socket obj '+JSON.stringify(this.socket.emit)+' '+JSON.stringify(this.socket)+' '+this.socket)
+            this.multySigChannelData = {
+                address: multisigAddress.address.toString(),
+                redeemScript: multisigAddress.redeemScript.toString(),
+                scriptPubKey: validateMS.scriptPubKey
+            };
+            const swapEvent = {
+                eventName: 'SELLER:STEP1',
+                socketId: this.myInfo.socketId,
+                tradeUUID: this.tradeUUID,
+                data: this.multySigChannelData
+            };
             this.socket.emit(`${this.myInfo.socketId}::swap`, swapEvent);
         } catch (error) {
             console.error(`InitTrade Error: ${error.message}`);
+            this.terminateTrade(`InitTrade: ${error.message}`);
         }
     }
 
     async onStep2(cpId) {
       this.logTime('Step 2 Start');
-
-      // --- basic guards (same behavior, clearer logs) ---
+      try {
+      // --- basic guards ---
       if (!this.multySigChannelData?.address) {
         throw new Error(`No Multisig Address`);
       }
@@ -160,7 +202,6 @@ class SellSwapper {
 
       // --- extract trade props; support SPOT (propIdDesired/amountDesired) and FUTURES (collateral/initMargin) ---
       const tprops = this.tradeInfo?.props ?? {};
-      console.log('props in step 2 '+JSON.stringify(tprops))
       const isFutures = ('collateral' in tprops) || ('initMargin' in tprops);
 
       // SPOT defaults (original names)
@@ -180,23 +221,18 @@ class SellSwapper {
             this.sellerInfo?.keypair?.address,
             this.buyerInfo?.keypair?.address
           );
-          const tag = col?.data ?? col; // some impls return {data:'A'|'B'}
+          const tag = col?.data ?? col;
           isColumnA = (tag === 'A');
         } else {
-          // your original hardcode
-          const columnRes = 'A';
-          // NOTE: your old code used columnRes.data; that would always be undefined.
-          isColumnA = (columnRes === 'A');
+          isColumnA = true;
         }
       } catch (_) {
-        // fall back to A, no crash
         isColumnA = true;
       }
 
       // --- build TL payload (commit/transfer; spot vs futures) ---
       let payload;
       if (transfer) {
-        // transfer path uses desired SPOT fields; if FUTURES provided, prefer futures collateral/initMargin
         const propertyId = isFutures ? collateral : propIdForSale;
         const amount     = isFutures ? initMargin : amountDesired;
 
@@ -207,7 +243,6 @@ class SellSwapper {
           destinationAddr: this.multySigChannelData.address,
         });
       } else {
-        // commit path; keep your encodeCommit API
         const propertyId = isFutures ? collateral : propIdForSale;
         const amount     = isFutures ? initMargin : amountDesired;
 
@@ -219,18 +254,19 @@ class SellSwapper {
       }
 
       // --- UTXO selection (largest-first) ---
-      console.log('calling list unspent ' + this.sellerInfo?.keypair?.address);
       const utxos = await this.listUnspentAsync(0, 999999, [this.sellerInfo.keypair.address]) ?? [];
       if (!Array.isArray(utxos) || utxos.length === 0) {
         throw new Error('No UTXOs found for seller');
       }
 
-      const sortedUTXOs = utxos.sort((a, b) =>
-        new BigNumber(b?.amount ?? 0).comparedTo(a?.amount ?? 0)
+      const sortedUTXOs = utxos.slice().sort((a, b) =>
+        new BigNumber(b?.amount ?? 0).comparedTo(new BigNumber(a?.amount ?? 0))
       );
 
-      const largestUtxo = {"txid":"c192a8c7b4ebdbc33d9813a78c0d5b09b2986435eff3db80e01ea1d4e85f7dd9","vout":1,"scriptPubKey":"00149bdfafb306394529df826ee4f1cb0e9a7809fb24","amount":0.01}//sortedUTXOs[0];
-      console.log('Largest UTXO:', JSON.stringify(largestUtxo));
+      const largestUtxo = sortedUTXOs[0];
+      if (!largestUtxo?.txid) {
+        throw new Error('Invalid UTXO returned for seller');
+      }
 
       const commitUTXOs = [{
         txid:         largestUtxo?.txid ?? largestUtxo?.txId,
@@ -239,51 +275,44 @@ class SellSwapper {
         amount:       largestUtxo?.amount
       }];
 
-      console.log('commitUTXOs:', JSON.stringify(commitUTXOs));
-
       // --- OP_RETURN payload hex ---
       const hexPayload = Buffer.from(payload ?? '', 'utf8').toString('hex');
-      console.log('payload ' + payload + ' hex ' + hexPayload);
 
-      // --- inputs/outputs (don’t assume vout 0 for the channel; we’ll decode below) ---
+      // --- inputs/outputs ---
       const _insForRawTx = commitUTXOs.map(({ txid, vout }) => ({ txid, vout }));
 
-      const dust = 0.000056;
-      const feeSats = 0.000030; // tweak to match current fee market
-      const change = new BigNumber(largestUtxo?.amount ?? 0).minus(dust).minus(feeSats).toNumber();
-      if (!(change > 0)) {
+      const dust = new BigNumber('0.000056');
+      const feeSats = new BigNumber('0.000030');
+      const changeBn = new BigNumber(largestUtxo?.amount ?? 0).minus(dust).minus(feeSats);
+      if (!changeBn.isFinite() || changeBn.lte(0)) {
         throw new Error('Insufficient UTXO for dust+fee');
       }
+      const change = Number(changeBn.toFixed(8));
 
       const _outsForRawTx = [
-        { [this.multySigChannelData.address]: dust },
+        { [this.multySigChannelData.address]: Number(dust.toFixed(8)) },
         { [this.myInfo.keypair.address]: change },
         { data: hexPayload }
       ];
 
-      console.log(
-        'inputs for create raw tx ' + JSON.stringify(_insForRawTx) +
-        ' outs ' + JSON.stringify(_outsForRawTx)
-      );
-
-      // --- create / decode / sign / send (same surface as your original) ---
-      let crtRes = await this.createRawTransactionAsync(_insForRawTx, _outsForRawTx);
-
+      // --- create / decode / sign (wallet RPC, never dumping WIF) / send ---
+      const crtRes = await this.createRawTransactionAsync(_insForRawTx, _outsForRawTx);
       const decoded = await this.decoderawtransactionAsync(crtRes);
-      console.log('decoded ' + JSON.stringify(decoded));
-      console.log('created commit tx ' + crtRes + ' type of ' + typeof(crtRes));
 
-      const wif = await this.dumpprivkeyAsync(this.myInfo.keypair.address);
-      const signResKey = await this.signrawtransactionwithkeyAsync(crtRes, [wif]);
-      console.log('signed with key ' + JSON.stringify(signResKey));
+      const signRes = await this.signrawtransactionwithwalletAsync(crtRes);
+      if (!signRes || !signRes.complete || !signRes.hex) {
+        throw new Error('Wallet failed to sign commit transaction');
+      }
 
-      const sendRes = await this.sendrawtransactionAsync(signResKey?.hex);
-      if (!sendRes) return new Error(`Failed to broadcast the transaction`);
-      console.log('sent commit ' + JSON.stringify(sendRes));
+      const sendRes = await this.sendrawtransactionAsync(signRes.hex);
+      if (typeof sendRes !== 'string' || !sendRes) {
+        throw new Error('Failed to broadcast commit transaction');
+      }
 
-      // --- locate the actual channel vout by address (don’t hardcode index 0) ---
+      // --- locate the actual channel vout by address ---
       const voutArr = decoded?.vout ?? [];
       const channelOut = voutArr.find(o =>
+        o?.scriptPubKey?.address === this.multySigChannelData?.address ||
         o?.scriptPubKey?.addresses?.[0] === this.multySigChannelData?.address
       ) || voutArr.find(o => o?.scriptPubKey?.asm?.includes(this.multySigChannelData?.address));
 
@@ -292,88 +321,137 @@ class SellSwapper {
       }
 
       const utxoData = {
-        amount:       channelOut.value ?? dust,
+        amount:       channelOut.value ?? Number(dust.toFixed(8)),
         vout:         channelOut.n ?? 0,
         txid:         sendRes,
         scriptPubKey: this.multySigChannelData.scriptPubKey,
         redeemScript: this.multySigChannelData.redeemScript,
       };
+      this._commitUtxo = utxoData;
 
-      const swapEvent = { eventName: 'SELLER:STEP3', socketId: this.myInfo.socketId, data: utxoData };
-      // keep your surface; if you want the NPM style route, flip this to myInfo
+      const swapEvent = {
+        eventName: 'SELLER:STEP3',
+        socketId: this.myInfo.socketId,
+        tradeUUID: this.tradeUUID,
+        data: utxoData
+      };
       this.socket.emit(`${this.sellerInfo.socketId}::swap`, swapEvent);
+      } catch (error) {
+        console.error(`Step 2 Error: ${error?.message || error}`);
+        this.terminateTrade(`Step 2: ${error?.message || error}`);
+      }
     }
 
     async onStep4(cpId, psbtHex, commitTxId /* optional: only provided on token-channel flows */) {
       this.logTime('Step 4 Start');
-       if (this._step4InFlight) return;
-        this._step4InFlight = true;
-    //try {
-        console.log('cpiID '+cpId +' buyer socket '+this.buyerInfo.socketId)
-        console.log('deets '+psbtHex+' '+commitTxId)
-        // 1) basic sanity
-        if (cpId !== this.buyerInfo?.socketId) return new Error(`Connection Error`);
-        if (!psbtHex) return new Error(`Missing PSBT Hex`);
+      if (this._step4InFlight) return;
+      this._step4InFlight = true;
+      try {
+        // 1) basic sanity & state ordering
+        if (cpId !== this.buyerInfo?.socketId) throw new Error('Connection Error');
+        if (!psbtHex || typeof psbtHex !== 'string') throw new Error('Missing PSBT Hex');
+        if (!this._commitUtxo) throw new Error('Unexpected Step 4 before Step 2 commit UTXO');
 
-        // 2) optional anti-RBF check on the commit tx (if caller supplies it)
+        // 2) anti-RBF check on counterparty commit tx when supplied
         if (commitTxId) {
-          try {
-            // Prefer an async wrapper if you have it; else fallback to raw RPC
-            const res = await this.getRawTransactionAsync(commitTxId, true);
-           
-            console.log('res '+JSON.stringify(res))
-            const vins = res.vin;
-            if (!Array.isArray(vins)) throw new Error('vin missing');
+          if (!isEvenHex(commitTxId) || commitTxId.length !== 64) {
+            throw new Error('Invalid commitTxId format');
+          }
+          const res = await this.getRawTransactionAsync(commitTxId, true);
+          const vins = res?.vin;
+          if (!Array.isArray(vins) || vins.length === 0) throw new Error('vin missing');
 
-            // BIP-125: any sequence < 0xFFFFFFFE signals opt-in RBF
-            const isRbf = vins.some(v => {
-              const seq = (v?.sequence ?? 0xffffffff) >>> 0;
-              return seq < 0xfffffffe;
-            });
-            console.log('is RBF? '+isRbf)
-            if(isRbf) throw new Error('RBF-enabled commit tx detected; aborting.');
-          } catch (e) {
-            return new Error(`Anti-RBF check failed: ${e?.message || e}`);
+          // BIP-125: any sequence < 0xFFFFFFFE signals opt-in RBF
+          const isRbf = vins.some(v => {
+            const seq = (v?.sequence ?? 0xffffffff) >>> 0;
+            return seq < 0xfffffffe;
+          });
+          if (isRbf) throw new Error('RBF-enabled commit tx detected; aborting.');
+        }
+
+        // 3) Verify untrusted buyer-constructed PSBT BEFORE signing (prevent blind-signing wallet drain)
+        const sellerAddr = this.sellerInfo?.keypair?.address;
+        const [sellerUtxos, sellerAddrInfo] = await Promise.all([
+          this.listUnspentAsync(0, 999999, sellerAddr ? [sellerAddr] : []).catch(() => []),
+          sellerAddr ? this.validateAddress(sellerAddr).catch(() => null) : Promise.resolve(null),
+        ]);
+
+        const forbiddenOutpoints = (Array.isArray(sellerUtxos) ? sellerUtxos : [])
+          .filter(u => !(u.txid === this._commitUtxo.txid && u.vout === this._commitUtxo.vout))
+          .map(u => ({ txid: u.txid, vout: u.vout }));
+        const forbiddenScripts = sellerAddrInfo?.scriptPubKey ? [sellerAddrInfo.scriptPubKey] : [];
+
+        // If this is a SPOT trade where seller expects LTC (propIdDesired === 0), enforce minimum payout
+        const tprops = this.tradeInfo?.props ?? {};
+        let minSellerPayoutSats = 0n;
+        if (this.typeTrade === 'SPOT' && tprops.propIdDesired === 0 && tprops.amountDesired !== undefined) {
+          const expectedBn = new BigNumber(tprops.amountDesired);
+          if (expectedBn.isFinite() && expectedBn.gt(0)) {
+            minSellerPayoutSats = BigInt(expectedBn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
           }
         }
 
-        // 3) pick network + sign PSBT with our WIF (your existing flow)
-        let network = this.test ? 'LTCTEST' : 'LTC';
-        const wif = await this.dumpprivkeyAsync(this.myInfo.keypair.address);
-        const signRes = await signPsbtRawTx({ wif, network, psbtHex }, this.client);
-        if (!signRes?.data?.psbtHex) return new Error(`Failed to sign the PSBT`);
-        console.log('sign res '+JSON.stringify(signRes))
-        if(signRes.data.isFinished){
+        verifySellerPsbt({
+          psbtHex,
+          expectedCommitUtxo: this._commitUtxo,
+          forbiddenOutpoints,
+          forbiddenScripts,
+          expectedOpReturnPrefixHex: '746c',
+          minSellerPayoutSats,
+          sellerScriptPubKeyHex: sellerAddrInfo?.scriptPubKey || null,
+        });
+
+        // 4) Sign PSBT via node walletprocesspsbt RPC — never dump private key WIF
+        const network = this.test ? 'LTCTEST' : 'LTC';
+        const signRes = await signPsbtRawTx({ network, psbtHex }, this.client);
+        if (!signRes?.data?.psbtHex) throw new Error(signRes?.error || 'Failed to sign the PSBT');
+
+        if (signRes.data.isFinished) {
             const sentTx = await this.sendTxWithSpecRetry(signRes.data.hex);
+            if (!sentTx || sentTx.error) {
+                throw new Error(sentTx?.error || 'Failed to broadcast finalized transaction');
+            }
             const data = { txid: sentTx, seller: true, trade: this.tradeInfo };
             this.logTime('Tx Broadcast');
             this.socket.emit(`${this.sellerInfo.socketId}::complete`, data);
-            return
+            this.removePreviousListeners();
+            if (typeof this.readyRes === 'function') {
+                this.readyRes({ data });
+            }
+            return;
         }
-        // 4) hand signed PSBT to seller for finalization/broadcast
+        // 5) hand signed PSBT back to buyer for finalization/broadcast
         const swapEvent = {
           eventName: 'SELLER:STEP5',
           socketId:  this.myInfo.socketId,
+          tradeUUID: this.tradeUUID,
           data:      signRes.data.psbtHex
         };
         this.socket.emit(`${this.sellerInfo.socketId}::swap`, swapEvent);
-
-      //} catch (error) {
+      } catch (error) {
         console.error(`Step 4 Error: ${error?.message || error}`);
-      //} finally {
-      //  this._step4InFlight = false;
-      //}
+        this.terminateTrade(`Step 4: ${error?.message || error}`);
+      } finally {
+        this._step4InFlight = false;
+      }
     }
 
     async onStep6(cpId, finalTx) {
         this.logTime('Step 6 Start');
         try {
-            if (cpId !== this.buyerInfo.socketId){console.log(`Connection Error`)};
+            if (cpId !== this.buyerInfo?.socketId) {
+                throw new Error('Connection Error: Socket ID mismatch');
+            }
 
             const data = { txid: finalTx, seller: true, trade: this.tradeInfo };
             this.socket.emit(`${this.sellerInfo.socketId}::complete`, data);
+            this.removePreviousListeners();
+            if (typeof this.readyRes === 'function') {
+                this.readyRes({ data });
+            }
         } catch (error) {
             console.error(`Step 6 Error: ${error.message}`);
+            this.terminateTrade(`Step 6: ${error.message}`);
         }
     }
 }

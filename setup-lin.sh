@@ -1,20 +1,35 @@
 #!/bin/bash
 set -euo pipefail
+umask 077
 
 ########################################
-# CONFIG — change these for your machine
+# CONFIG — override via environment or edit for your machine
 ########################################
-PROJECT_ROOT="/path/to/your/project"         # <- set to your project root
+PROJECT_ROOT="${PROJECT_ROOT:-/path/to/your/project}"         # <- set to your project root
 APP_DIR="$PROJECT_ROOT/node_modules/tradelayer"
-BTC_VERSION="22.0"                            # Taproot-capable old-but-stable release
-NETWORK="bitcoin-mainnet"                     # bitcoin-mainnet | bitcoin-testnet
+BTC_VERSION="${BTC_VERSION:-22.0}"                            # Taproot-capable old-but-stable release
+NETWORK="${NETWORK:-bitcoin-mainnet}"                         # bitcoin-mainnet | bitcoin-testnet
 
-# RPC creds for your algo (simple mode)
-RPC_USER="user"
-RPC_PASS="pass"
+# RPC creds (generated randomly if RPC_PASS is not provided in environment)
+RPC_USER="${RPC_USER:-tradelayer}"
+if [[ -z "${RPC_PASS:-}" ]]; then
+  if command -v openssl >/dev/null 2>&1; then
+    RPC_PASS="$(openssl rand -hex 24)"
+  else
+    RPC_PASS="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  fi
+fi
+
+# Validate credentials & wallet name against newline/control injection
+for _v in "$RPC_USER" "$RPC_PASS" "${WALLET_NAME:-mywallet}"; do
+  if [[ "$_v" == *$'\n'* || "$_v" == *$'\r'* ]]; then
+    echo "Error: Configuration values must not contain newline characters." >&2
+    exit 1
+  fi
+done
 
 # Wallet name (created if missing)
-WALLET_NAME="mywallet"
+WALLET_NAME="${WALLET_NAME:-mywallet}"
 
 ########################################
 # Derived settings (do not edit)
@@ -59,7 +74,8 @@ RPC_PASS=$RPC_PASS
 AUTODETECT=0
 TIMEOUT_MS=60000
 EOF
-echo ".env written to $APP_DIR/.env"
+chmod 600 "$APP_DIR/.env"
+echo ".env written to $APP_DIR/.env (mode 0600)"
 
 ########################################
 # 2) Fetch & install Bitcoin Core $BTC_VERSION
@@ -80,7 +96,8 @@ bitcoind -version
 ########################################
 echo "Configuring $BITCOIN_CONF …"
 mkdir -p "$DATADIR"
-# Create fresh if missing; otherwise ensure required keys exist/updated
+chmod 700 "$DATADIR"
+# Create fresh if missing; otherwise safely update keys without sed delimiter injection
 if [[ ! -f "$BITCOIN_CONF" ]]; then
   cat > "$BITCOIN_CONF" <<EOF
 server=1
@@ -88,6 +105,8 @@ daemon=1
 prune=2000
 txindex=0
 dbcache=450
+rpcallowip=127.0.0.1
+rpcbind=127.0.0.1
 
 rpcuser=$RPC_USER
 rpcpassword=$RPC_PASS
@@ -95,37 +114,25 @@ rpcpassword=$RPC_PASS
 $CONF_SECTION
 rpcport=$RPC_PORT
 EOF
-  echo "Created $BITCOIN_CONF"
+  chmod 600 "$BITCOIN_CONF"
+  echo "Created $BITCOIN_CONF (mode 0600)"
 else
-  # Ensure essential values are present/updated
-  grep -q '^server=' "$BITCOIN_CONF" || echo "server=1" >> "$BITCOIN_CONF"
-  grep -q '^daemon=' "$BITCOIN_CONF" || echo "daemon=1" >> "$BITCOIN_CONF"
-  grep -q '^prune='  "$BITCOIN_CONF" || echo "prune=2000" >> "$BITCOIN_CONF"
-  grep -q '^txindex=' "$BITCOIN_CONF" || echo "txindex=0" >> "$BITCOIN_CONF"
-  grep -q '^dbcache=' "$BITCOIN_CONF" || echo "dbcache=450" >> "$BITCOIN_CONF"
-
-  if grep -q '^rpcuser=' "$BITCOIN_CONF"; then
-    sed -i "s/^rpcuser=.*/rpcuser=$RPC_USER/" "$BITCOIN_CONF"
-  else
-    echo "rpcuser=$RPC_USER" >> "$BITCOIN_CONF"
+  TMP_CONF="$(mktemp "$DATADIR/.bitcoin.conf.XXXXXX")"
+  grep -Ev '^(rpcuser|rpcpassword|rpcport)=' "$BITCOIN_CONF" > "$TMP_CONF" || true
+  grep -q '^server=' "$TMP_CONF" || echo "server=1" >> "$TMP_CONF"
+  grep -q '^daemon=' "$TMP_CONF" || echo "daemon=1" >> "$TMP_CONF"
+  grep -q '^prune='  "$TMP_CONF" || echo "prune=2000" >> "$TMP_CONF"
+  grep -q '^txindex=' "$TMP_CONF" || echo "txindex=0" >> "$TMP_CONF"
+  grep -q '^dbcache=' "$TMP_CONF" || echo "dbcache=450" >> "$TMP_CONF"
+  printf 'rpcuser=%s\n' "$RPC_USER" >> "$TMP_CONF"
+  printf 'rpcpassword=%s\n' "$RPC_PASS" >> "$TMP_CONF"
+  if ! grep -q "^\[test\]\|\[main\]" "$TMP_CONF"; then
+    echo "$CONF_SECTION" >> "$TMP_CONF"
   fi
-
-  if grep -q '^rpcpassword=' "$BITCOIN_CONF"; then
-    sed -i "s/^rpcpassword=.*/rpcpassword=$RPC_PASS/" "$BITCOIN_CONF"
-  else
-    echo "rpcpassword=$RPC_PASS" >> "$BITCOIN_CONF"
-  fi
-
-  # Ensure correct port under the right section
-  if ! grep -q "^\[test\]\|\[main\]" "$BITCOIN_CONF"; then
-    # add section if none present
-    echo "$CONF_SECTION" >> "$BITCOIN_CONF"
-  fi
-  # remove any existing rpcport in file and set current
-  sed -i "/^rpcport=/d" "$BITCOIN_CONF"
-  echo "rpcport=$RPC_PORT" >> "$BITCOIN_CONF"
-
-  echo "Updated $BITCOIN_CONF"
+  printf 'rpcport=%s\n' "$RPC_PORT" >> "$TMP_CONF"
+  chmod 600 "$TMP_CONF"
+  mv "$TMP_CONF" "$BITCOIN_CONF"
+  echo "Updated $BITCOIN_CONF (mode 0600)"
 fi
 
 ########################################
@@ -133,18 +140,18 @@ fi
 ########################################
 echo "Starting bitcoind ($NETWORK) …"
 # Stop any stray instance (ignore errors)
-bitcoin-cli $NET_FLAG stop >/dev/null 2>&1 || true
+bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG stop >/dev/null 2>&1 || true
 pkill -f bitcoind >/dev/null 2>&1 || true
 sleep 2
 
-bitcoind -daemon $NET_FLAG
+bitcoind -conf="$BITCOIN_CONF" -daemon $NET_FLAG
 sleep 3
 
 ########################################
 # 5) Wait until RPC is ready
 ########################################
 echo "Waiting for bitcoind RPC @ 127.0.0.1:$RPC_PORT …"
-until bitcoin-cli $NET_FLAG -rpcconnect=127.0.0.1 -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" getblockchaininfo >/dev/null 2>&1; do
+until bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcconnect=127.0.0.1 -rpcport="$RPC_PORT" getblockchaininfo >/dev/null 2>&1; do
   echo " … still initializing (will retry)…"
   sleep 5
 done
@@ -155,19 +162,19 @@ echo "bitcoind is ready."
 ########################################
 echo "Preparing wallet: $WALLET_NAME"
 # listwallets returns a JSON array of loaded wallets
-if ! bitcoin-cli $NET_FLAG -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" listwallets | grep -q "\"$WALLET_NAME\""; then
+if ! bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcport="$RPC_PORT" listwallets | grep -q "\"$WALLET_NAME\""; then
   # if wallet file exists on disk, load; else create
-  if bitcoin-cli $NET_FLAG -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" listwalletdir | grep -q "\"$WALLET_NAME\""; then
+  if bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcport="$RPC_PORT" listwalletdir | grep -q "\"$WALLET_NAME\""; then
     echo "Loading existing wallet…"
-    bitcoin-cli $NET_FLAG -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" loadwallet "$WALLET_NAME" >/dev/null
+    bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcport="$RPC_PORT" loadwallet "$WALLET_NAME" >/dev/null
   else
     echo "Creating new wallet…"
-    bitcoin-cli $NET_FLAG -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" createwallet "$WALLET_NAME" >/dev/null
+    bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcport="$RPC_PORT" createwallet "$WALLET_NAME" >/dev/null
   fi
 fi
 
 echo "Generating a new address…"
-ADDR=$(bitcoin-cli $NET_FLAG -rpcport=$RPC_PORT -rpcuser="$RPC_USER" -rpcpassword="$RPC_PASS" -rpcwallet="$WALLET_NAME" getnewaddress "" bech32)
+ADDR=$(bitcoin-cli -conf="$BITCOIN_CONF" $NET_FLAG -rpcport="$RPC_PORT" -rpcwallet="$WALLET_NAME" getnewaddress "" bech32)
 echo "Wallet address: $ADDR"
 
 ########################################
@@ -199,5 +206,5 @@ if [[ -d "src" ]]; then
 fi
 
 echo "=== Setup complete (Bitcoin, $NETWORK) ==="
-echo "RPC: http://$RPC_USER:$RPC_PASS@127.0.0.1:$RPC_PORT/"
+echo "RPC endpoint: http://127.0.0.1:$RPC_PORT/ (credentials stored in $BITCOIN_CONF and $APP_DIR/.env)"
 echo "Wallet: $WALLET_NAME   Address: $ADDR"

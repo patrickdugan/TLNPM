@@ -10,9 +10,12 @@ set "BTC_VERSION=22.0"
 REM NETWORK can be mainnet or testnet
 set "NETWORK=mainnet"
 
-REM Simple RPC creds for your algo / core client
-set "RPC_USER=user"
-set "RPC_PASS=pass"
+REM RPC creds (generated randomly if RPC_PASS is not set in environment)
+if not defined RPC_USER set "RPC_USER=tradelayer"
+if not defined RPC_PASS (
+  for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$b = New-Object byte[] 24; [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); [System.BitConverter]::ToString($b).Replace('-','').ToLower()"`) do set "RPC_PASS=%%R"
+)
+if not defined RPC_PASS goto :fail
 
 REM Wallet name
 set "WALLET_NAME=mywallet"
@@ -63,14 +66,14 @@ REM 2) Fetch & install Bitcoin Core
 echo.
 echo Fetching Bitcoin Core v%BTC_VERSION% for Win64 ...
 if not exist "%ZIP_FILE%" (
-  powershell -NoProfile -Command "Invoke-WebRequest -Uri '%BITCOIN_URL%' -OutFile '%ZIP_FILE%'" || goto :fail
+  powershell -NoProfile -Command "Invoke-WebRequest -Uri $env:BITCOIN_URL -OutFile $env:ZIP_FILE" || goto :fail
 ) else (
   echo Zip already present at %ZIP_FILE%
 )
 
 echo Extracting Bitcoin Core to "%EXTRACT_DIR%" ...
 if exist "%EXTRACT_DIR%" rmdir /s /q "%EXTRACT_DIR%"
-powershell -NoProfile -Command "Expand-Archive -Path '%ZIP_FILE%' -DestinationPath '%EXTRACT_DIR%'" || goto :fail
+powershell -NoProfile -Command "Expand-Archive -Path $env:ZIP_FILE -DestinationPath $env:EXTRACT_DIR" || goto :fail
 
 REM 3) Write bitcoin.conf
 echo.
@@ -157,7 +160,7 @@ popd
 
 echo.
 echo === Setup complete (Bitcoin / %NETWORK%) ===
-echo RPC: http://%RPC_USER%:%RPC_PASS%@127.0.0.1:%RPC_PORT%/
+echo RPC endpoint: http://127.0.0.1:%RPC_PORT%/ (credentials stored in %CONF_FILE% and %APP_DIR%\.env)
 echo Wallet: %WALLET_NAME%   Address: %ADDR%
 goto :eof
 

@@ -34,11 +34,10 @@ const NETWORKS = {
 };
 
 const getNetworkConfig = (networkCode) => {
-    const network = NETWORKS[networkCode];
-    if (!network) {
+    if (typeof networkCode !== 'string' || !Object.prototype.hasOwnProperty.call(NETWORKS, networkCode)) {
         throw new Error(`Unsupported network code: ${networkCode}`);
     }
-    return network;
+    return NETWORKS[networkCode];
 };
 
 
@@ -62,8 +61,12 @@ const initializePromisifiedMethods = (client) => ({
 });
 
 function formatAmount(amt) {
-  // Work in satoshis and back to LTC string
-  return (Math.floor(new BigNumber(amt).times(1e8).toNumber()) / 1e8).toFixed(8);
+  const bn = new BigNumber(amt);
+  if (!bn.isFinite() || bn.isNegative()) {
+    throw new RangeError(`Invalid LTC amount: ${amt}`);
+  }
+  // Work in integer satoshis via BigNumber to avoid IEEE-754 precision loss
+  return bn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).dividedBy(1e8).toFixed(8);
 }
 
 // Functions refactored to accept `client` and use its methods
@@ -78,44 +81,54 @@ const buildLitecoinTransaction = async (txConfig, client) => {
             network = 'LTCTEST',
         } = txConfig;
 
+        const amountBn = new BigNumber(amount);
+        if (!amountBn.isFinite() || amountBn.isNegative()) {
+            throw new RangeError(`Invalid trade amount: ${amount}`);
+        }
+        if (!buyerKeyPair?.address || !sellerKeyPair?.address) {
+            throw new Error('Missing buyer or seller address');
+        }
+        if (!Array.isArray(commitUTXOs)) {
+            throw new Error('commitUTXOs must be an array');
+        }
+
         const { listUnspentAsync, createRawTransactionAsync } = initializePromisifiedMethods(client);
 
         const buyerAddress = buyerKeyPair.address;
         const sellerAddress = sellerKeyPair.address;
 
         // Fetch unspent UTXOs for the buyer
-        const luRes = await listUnspentAsync(); 
-        const _utxos = luRes
+        const luRes = await listUnspentAsync();
+        const _utxos = (Array.isArray(luRes) ? luRes : [])
             .map((i) => ({ ...i, pubkey: buyerKeyPair.pubkey }))
-            .sort((a, b) => b.amount - a.amount);   
-
+            .sort((a, b) => new BigNumber(b.amount).comparedTo(new BigNumber(a.amount)));
 
         const utxos = [...commitUTXOs, ..._utxos];
-        const minAmount = 0.000056;
-        const buyerLtcAmount = minAmount;
-        const sellerLtcAmount = Math.max(amount, minAmount);
-        const minAmountForAllOuts = buyerLtcAmount + sellerLtcAmount;
-        console.log('utxos before get getEnoughInputs2 '+JSON.stringify(utxos))
-        const inputsRes = getEnoughInputs2(utxos, minAmountForAllOuts);
-        const { finalInputs, fee, amountSum } = inputsRes;
-        console.log('final inputs' +JSON.stringify(finalInputs))
-        const _inputsSum = finalInputs
-        .map(({ amount }) => new BigNumber(amount))
-        .reduce((a, b) => a.plus(b), new BigNumber(0));        
-        const inputsSum = _inputsSum;
+        const minAmountBn = new BigNumber('0.000056');
+        const buyerLtcAmountBn = minAmountBn;
+        const sellerLtcAmountBn = BigNumber.maximum(amountBn, minAmountBn);
+        const minAmountForAllOutsBn = buyerLtcAmountBn.plus(sellerLtcAmountBn);
 
+        const inputsRes = getEnoughInputs2(utxos, minAmountForAllOutsBn.toString());
+        const { finalInputs, fee } = inputsRes;
+        const inputsSumBn = finalInputs
+            .map(({ amount: a }) => new BigNumber(a))
+            .reduce((acc, cur) => acc.plus(cur), new BigNumber(0));
+        const feeBn = new BigNumber(fee);
 
-        const changeBuyerLtcAmount = Math.max(inputsSum - sellerLtcAmount - fee, buyerLtcAmount);
+        const changeBuyerLtcAmountBn = inputsSumBn.minus(sellerLtcAmountBn).minus(feeBn);
+        if (changeBuyerLtcAmountBn.lt(buyerLtcAmountBn)) {
+            throw new Error('Insufficient funds: inputs cannot cover outputs, change dust, and fee');
+        }
 
-        const hexPayload = Buffer.from(payload, 'utf8').toString('hex');
+        const hexPayload = Buffer.from(String(payload ?? ''), 'utf8').toString('hex');
         const _insForRawTx = finalInputs.map(({ txid, vout }) => ({ txid, vout }));
         const _outsForRawTx = [
-            { [buyerAddress]: formatAmount(changeBuyerLtcAmount) },
-            { [sellerAddress]: formatAmount(sellerLtcAmount) },
+            { [buyerAddress]: formatAmount(changeBuyerLtcAmountBn) },
+            { [sellerAddress]: formatAmount(sellerLtcAmountBn) },
             { data: hexPayload },
         ];
 
-        console.log('outs for create raw tx utxo trade '+JSON.stringify(_outsForRawTx))
         const crtRes = await createRawTransactionAsync(_insForRawTx, _outsForRawTx);
         const finalTx = crtRes;
 
@@ -123,8 +136,6 @@ const buildLitecoinTransaction = async (txConfig, client) => {
             rawtx: finalTx,
             inputs: finalInputs,
         };
-
-        console.log('psbt config '+JSON.stringify(psbtHexConfig))
 
         const psbtHexRes = await buildPsbtViaRpc(psbtHexConfig, client, network);
         if (psbtHexRes.error) throw new Error(`buildPsbt: ${psbtHexRes.error}`);
@@ -157,32 +168,30 @@ async function buildPsbtViaRpc(buildPsbtOptions, client, networkCode) {
     decodepsbtAsync
   } = initializePromisifiedMethods(client);
 
-  //try {
-    const { rawtx, inputs } = buildPsbtOptions;
-    if (!rawtx) throw new Error('Missing rawtx');
+  try {
+    const { rawtx, inputs } = buildPsbtOptions || {};
+    if (!rawtx || typeof rawtx !== 'string') throw new Error('Missing rawtx');
+    if (!Array.isArray(inputs) || inputs.length === 0) throw new Error('Missing inputs');
 
     // 1) Decode the raw TX to gather its outputs (e.g. [ { address: X, amount: Y }, { data: "hex" }, ... ])
     const decoded = await decodeRawTransactionAsync(rawtx);
-    if (!decoded || !decoded.vout) {
+    if (!decoded || !Array.isArray(decoded.vout)) {
       throw new Error('Failed to decode raw transaction');
     }
 
-    // We convert each output into the format needed by walletcreatefundedpsbt:
+    // We convert each output into the format needed by createpsbt:
     // { [address]: amount } or { data: <hex payload> } for OP_RETURN
     const outputsForRpc = [];
     for (const out of decoded.vout) {
       const value = out.value; // LTC
-      const spk = out.scriptPubKey;
+      const spk = out.scriptPubKey || {};
 
       if (spk.type === 'nulldata') {
-        // OP_RETURN
-        // Usually 'asm' is "OP_RETURN <payload-hex>"
         const parts = spk.asm ? spk.asm.split(' ') : [];
         const opReturnHex = parts[1] || '';
         outputsForRpc.push({ data: opReturnHex });
       } else {
-        // Standard address output
-        const address = spk.addresses && spk.addresses[0];
+        const address = spk.address || (Array.isArray(spk.addresses) && spk.addresses[0]);
         if (!address) {
           throw new Error(`Output script is not recognized as an address: ${spk.asm}`);
         }
@@ -190,45 +199,35 @@ async function buildPsbtViaRpc(buildPsbtOptions, client, networkCode) {
       }
     }
 
-    // 2) Build the 'inputs' param for walletcreatefundedpsbt
-    // Typically: { txid, vout, ...(optionally "sequence", "amount") }
-    // If you pass "amount", it's in LTC. This can help the node if it doesn't know the UTXO or if watch-only.
+    // 2) Build the 'inputs' param for createpsbt
     const inputsForRpc = inputs.map((inp) => ({
       txid: inp.txid,
       vout: inp.vout,
-      // optional: sequence, e.g. 0xffffffff
-      amount: inp.amount, // walletcreatefundedpsbt expects LTC for watch-only or unknown UTXOs
+      amount: inp.amount,
     }));
 
-    // 3) Call walletcreatefundedpsbt to form a partial PSBT
-    // - We pass 0 for locktime, an empty or custom options object, and bip32derivs = false if you prefer.
-    const options = {
-      // example: feeRate: 0.00002,
-      // example: includeWatching: true,
-      "include_unsafe": true
-    };
-    const bip32derivs = false; // whether to store BIP32 derivation info in the PSBT
-
-    console.log('outputs and inputs for psbt '+JSON.stringify(inputsForRpc)+' '+JSON.stringify(outputsForRpc))
     const result = await createPsbtAsync(inputsForRpc, outputsForRpc);
-    console.log('create psbt result '+JSON.stringify(result))
+    await decodepsbtAsync(result);
 
-    const decode = await decodepsbtAsync(result)
-    console.log('decode '+JSON.stringify(decode))
     // 4) Convert the base64 PSBT => bitcoinjs-lib PSBT object
-    // Provide the correct LTC network parameters
-    const network = getNetworkConfig(networkCode); // your function that returns { bech32, bip32, ... }
-    let psbt = Psbt.fromBase64(result, { network });
+    const network = getNetworkConfig(networkCode);
+    const psbt = Psbt.fromBase64(result, { network });
 
-    // 5) Inject the correct "value" (amount in satoshis) and optional "witnessScript" for each input
-    //    Because walletcreatefundedpsbt may not know about custom witnessScripts.
-    //    Also ensure each input has the correct 'value' in satoshis for PSBT correctness.
+    // 5) Inject validated witnessUtxo value (satoshis) and optional witnessScript
     inputs.forEach((inp, i) => {
-    const valueSats = new BigNumber(inp.amount).times(1e8).integerValue().toNumber();      // 'witnessUtxo' => { script: Buffer, value: bigInt } for segwit
+      const amtBn = new BigNumber(inp.amount);
+      if (!amtBn.isFinite() || amtBn.isNegative()) {
+        throw new RangeError(`Invalid input ${i} amount: ${inp.amount}`);
+      }
+      const valueSats = amtBn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).toNumber();
+      if (!Number.isSafeInteger(valueSats) || valueSats < 0) {
+        throw new RangeError(`Input ${i} satoshi amount out of safe range`);
+      }
+      if (typeof inp.scriptPubKey !== 'string' || !/^[0-9a-fA-F]+$/.test(inp.scriptPubKey) || inp.scriptPubKey.length % 2 !== 0) {
+        throw new Error(`Invalid scriptPubKey hex on input ${i}`);
+      }
       const script = Buffer.from(inp.scriptPubKey, 'hex');
 
-      // Update the input to ensure the correct witnessUtxo
-      // (the node might have done this already if it's in your wallet, but let's be certain)
       psbt.updateInput(i, {
         witnessUtxo: {
           script,
@@ -236,22 +235,24 @@ async function buildPsbtViaRpc(buildPsbtOptions, client, networkCode) {
         },
       });
 
-      // If this is a P2WSH with a known 2-of-2 script, attach it:
       if (inp.redeemScript) {
+        if (typeof inp.redeemScript !== 'string' || !/^[0-9a-fA-F]+$/.test(inp.redeemScript) || inp.redeemScript.length % 2 !== 0) {
+          throw new Error(`Invalid redeemScript hex on input ${i}`);
+        }
         psbt.updateInput(i, {
           witnessScript: Buffer.from(inp.redeemScript, 'hex'),
         });
       }
     });
 
-    // 6) Export the final PSBT as hex, so you can share with other signers using bitcoinjs-lib
+    // 6) Export the final PSBT as hex
     const psbtHex = psbt.toHex();
     return { data: psbtHex };
 
-  //} catch (err) {
-  //  console.error('buildPsbtViaRpc error:', err.message);
-  //  return { error: err.message };
-  //}
+  } catch (err) {
+    console.error('buildPsbtViaRpc error:', err.message);
+    return { error: err.message };
+  }
 }
 
 
@@ -292,29 +293,68 @@ const buildPsbt = (buildPsbtOptions, networkCode) => {
 };*/
 
 const getEnoughInputs2 = (_inputs, amount) => {
+    if (!Array.isArray(_inputs)) {
+        throw new TypeError('Inputs must be an array');
+    }
+    const targetBn = new BigNumber(amount);
+    if (!targetBn.isFinite() || targetBn.isNegative()) {
+        throw new RangeError(`Invalid target amount: ${amount}`);
+    }
+    const feePerInputBn = new BigNumber(0.2).times(minFeeLtcPerKb);
     const finalInputs = [];
-    let amountSum= 0
-    _inputs.forEach((u) => {
-        const _amountSum = finalInputs
-            .map((r) => new BigNumber(r.amount))
-            .reduce((a, b) => a.plus(b), new BigNumber(0));
-        amountSum += _amountSum.toNumber();
-        const _fee = new BigNumber(0.2 * minFeeLtcPerKb).times(finalInputs.length + 1).toNumber();
-        if (amountSum < new BigNumber(amount).plus(_fee).toNumber()) finalInputs.push(u);
-    });
-    const fee = new BigNumber(0.2 * minFeeLtcPerKb).times(finalInputs.length).toNumber();
-    return { finalInputs, fee, amountSum };
+    let sumBn = new BigNumber(0);
+
+    for (const u of _inputs) {
+        if (!u || typeof u !== 'object') continue;
+        const uAmtBn = new BigNumber(u.amount);
+        if (!uAmtBn.isFinite() || uAmtBn.lte(0)) continue;
+
+        const requiredWithNextFee = targetBn.plus(feePerInputBn.times(finalInputs.length + 1));
+        if (sumBn.lt(requiredWithNextFee)) {
+            finalInputs.push(u);
+            sumBn = sumBn.plus(uAmtBn);
+        }
+        const currentFee = feePerInputBn.times(finalInputs.length);
+        if (finalInputs.length > 0 && sumBn.gte(targetBn.plus(currentFee))) {
+            break;
+        }
+    }
+
+    const feeBn = feePerInputBn.times(finalInputs.length);
+    if (finalInputs.length === 0 || sumBn.lt(targetBn.plus(feeBn))) {
+        throw new Error('Insufficient UTXO funds to cover target amount and fee');
+    }
+    return { finalInputs, fee: feeBn.toNumber(), amountSum: sumBn.toNumber() };
 };
 
 
 const getEnoughInputs = (_inputs, amount) => {
+    if (!Array.isArray(_inputs)) {
+        throw new TypeError('Inputs must be an array');
+    }
+    const targetBn = new BigNumber(amount);
+    if (!targetBn.isFinite() || targetBn.isNegative()) {
+        throw new RangeError(`Invalid target amount: ${amount}`);
+    }
     const finalInputs = [];
-    _inputs.forEach(u => {
-        const _amountSum = finalInputs.map(r => new BigNumber(r.amount)).reduce((a, b) => a.plus(b), new BigNumber(0)); // Sum inputs using BigNumber
-        const amountSum = _amountSum.toNumber(); // Convert back to regular number
-        if (amountSum < new BigNumber(amount).toNumber()) finalInputs.push(u);  // Adds inputs until the sum reaches 'amount'
-    });
-    const fee = new BigNumber(0.2 * minFeeLtcPerKb).times(finalInputs.length).toNumber();  // Fee based on selected inputs
+    let sumBn = new BigNumber(0);
+
+    for (const u of _inputs) {
+        if (!u || typeof u !== 'object') continue;
+        const uAmtBn = new BigNumber(u.amount);
+        if (!uAmtBn.isFinite() || uAmtBn.lte(0)) continue;
+
+        if (sumBn.lt(targetBn)) {
+            finalInputs.push(u);
+            sumBn = sumBn.plus(uAmtBn);
+        }
+        if (sumBn.gte(targetBn)) break;
+    }
+
+    if (finalInputs.length === 0 || sumBn.lt(targetBn)) {
+        throw new Error('Insufficient UTXO funds to cover target amount');
+    }
+    const fee = new BigNumber(0.2).times(minFeeLtcPerKb).times(finalInputs.length).toNumber();
     return { finalInputs, fee };
 };
 
@@ -360,19 +400,18 @@ const signPsbtRawTx = (signOptions, client) => {
 
     const signPsbtRawTx = async (signOptions, client) => {
         try {
-            const { wif, network, psbtHex } = signOptions;
+            const { psbtHex } = signOptions || {};
+            if (typeof psbtHex !== 'string' || !/^[0-9a-fA-F]+$/.test(psbtHex) || psbtHex.length % 2 !== 0) {
+                throw new Error('Invalid psbtHex provided for signing');
+            }
             const { signpsbtAsync } = initializePromisifiedMethods(client);
 
-            // Convert PSBT to Base64 for RPC
-            const psbt = Psbt.fromHex(psbtHex); // Load the PSBT from hex
-            const psbt64 = psbt.toBase64(); // Convert PSBT to Base64 (required for RPC)
-
-            console.log('PSBT in Base64:', psbt64);
+            // Convert PSBT to Base64 for walletprocesspsbt RPC (keeps private keys inside node wallet)
+            const psbt = Psbt.fromHex(psbtHex);
+            const psbt64 = psbt.toBase64();
 
             // Use RPC to sign the PSBT
             const signResult = await signpsbtAsync(psbt64);
-
-            console.log('RPC Sign Result:', signResult);
 
             // Check if the RPC returned a valid result
             if (!signResult || !signResult.psbt) {
@@ -381,15 +420,12 @@ const signPsbtRawTx = (signOptions, client) => {
 
             // Convert the returned PSBT back to a Psbt object
             const signedPsbt = Psbt.fromBase64(signResult.psbt);
-            const signedHex = signedPsbt.toHex()
-            // Check if the PSBT is finalized
-            console.log('signed hex '+JSON.stringify(signedHex))
+            const signedHex = signedPsbt.toHex();
+
             if (signResult.complete) {
-                const finalHex = signedPsbt.extractTransaction().toHex(); // Extract the final transaction
-                console.log('Finalized Transaction Hex:', finalHex);
-                return { data: { psbtHex: signResult.psbt, isFinished: true, hex: finalHex } };
+                const finalHex = signedPsbt.extractTransaction().toHex();
+                return { data: { psbtHex: signedHex, isFinished: true, hex: finalHex } };
             } else {
-                console.log('PSBT partially signed, returning for further processing.');
                 return { data: { psbtHex: signedHex, isFinished: false } };
             }
         } catch (error) {
@@ -507,5 +543,9 @@ module.exports = {
     buildTokenTradeTransaction,
     buildFuturesTransaction,
     getUTXOFromCommit,
-    signPsbtRawTx
+    signPsbtRawTx,
+    getEnoughInputs,
+    getEnoughInputs2,
+    formatAmount,
+    getNetworkConfig,
 };

@@ -9,18 +9,64 @@ const walletListener = require('./tradelayer.js/src/walletInterface.js');
 const { createTransport } = require('./ws-transport');
 const { FundingManager } = require('./fundingManager');
 
+const MAX_HTTP_RESPONSE_BYTES = 5 * 1024 * 1024;
+const HTTP_TIMEOUT_MS = 15000;
+const NETWORK_NAME_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+function buildEndpoints(baseURL, port) {
+    if (typeof baseURL !== 'string' || baseURL.trim().length === 0 || /[\r\n\0\s]/.test(baseURL)) {
+        throw new Error('Invalid baseURL');
+    }
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Invalid port: ${port}`);
+    }
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(baseURL);
+    const parsed = new URL(hasScheme ? baseURL : `http://${baseURL}`);
+    const allowedSchemes = new Set(['http:', 'https:', 'ws:', 'wss:']);
+    if (!allowedSchemes.has(parsed.protocol)) {
+        throw new Error(`Unsupported baseURL protocol: ${parsed.protocol}`);
+    }
+    if (parsed.username || parsed.password) {
+        throw new Error('baseURL must not contain embedded credentials');
+    }
+    if (parsed.pathname && parsed.pathname !== '/') {
+        throw new Error('baseURL must not include a path');
+    }
+    if (parsed.search || parsed.hash) {
+        throw new Error('baseURL must not include query parameters or fragments');
+    }
+    const isSecure = parsed.protocol === 'https:' || parsed.protocol === 'wss:';
+    const httpScheme = isSecure ? 'https' : 'http';
+    const wsScheme = isSecure ? 'wss' : 'ws';
+    const host = parsed.hostname.includes(':') ? `[${parsed.hostname}]` : parsed.hostname;
+    return {
+        apiUrl: `${httpScheme}://${host}:${portNum}`,
+        wsUrl: `${wsScheme}://${host}:${portNum}/ws`,
+    };
+}
+
+function validateNetworkParam(network) {
+    if (typeof network !== 'string' || !NETWORK_NAME_RE.test(network)) {
+        throw new Error(`Invalid network identifier: ${network}`);
+    }
+    return network;
+}
+
 class ApiWrapper {
     constructor(baseURL, port,test,tlAlreadyOn=false,address,pubkey,network) {
         console.log('constructing API wrapper' +baseURL+' '+port+' test?'+test+' tlOn? '+tlAlreadyOn)
+        const { apiUrl, wsUrl } = buildEndpoints(baseURL, port);
+        if (network !== undefined && network !== null) {
+            validateNetworkParam(network);
+        }
         this.baseURL = baseURL;
-        this.port = port;
-        this.apiUrl = `${this.baseURL}:${this.port}`;
+        this.port = Number(port);
+        this.apiUrl = apiUrl;  // REST endpoint (preserves HTTPS when baseURL is https/wss)
+        this.wsUrl  = wsUrl;   // WS endpoint (preserves WSS when baseURL is https/wss)
         this.socket = null;
         this.funding = new FundingManager();
-        const netloc = baseURL.replace(/^ws:\/\/|^wss:\/\//, '').replace(/^http:\/\/|^https:\/\//, '');
-        this.apiUrl = `http://${netloc}:${port}`;  // REST endpoint
-        this.wsUrl  = `ws://${netloc}:${port}/ws`; // WS endpoint  // Create an instance of your TxService
-        this.network = network
+        this.network = network;
         this.myInfo = {address: address, keypair:{address: address, pubkey: pubkey}};  // Add buyer/seller info as needed
         this.myInfo.otherAddrs = []
         this.client = network && network.toUpperCase().startsWith('BTC')
@@ -35,26 +81,20 @@ class ApiWrapper {
 
     // Function to initialize a socket connection
     _initializeSocket() {
-            this.socket = createTransport({ type: 'ws', url: this.wsUrl },{}, this.network);
-            console.log('this ws '+JSON.stringify(this.socket))
-            console.log('connect func '+this.socket.connect())
-            this.socket.connect(this.wsUrl).then(() => {
-                console.log(`Connected to Orderbook Server via WS event-bus`);
-                this.myInfo.socketId = null; // Not used in event-bus
-                orderbookSession = new OrderbookSession(this.socket, this.myInfo, this.client, this.test);
-            });
+        this.socket = createTransport({ type: 'ws', url: this.wsUrl }, {}, this.network);
+        this.socket.connect(this.wsUrl).then(() => {
+            console.log(`Connected to Orderbook Server via WS event-bus`);
+            this.myInfo.socketId = null; // Not used in event-bus
+            orderbookSession = new OrderbookSession(this.socket, this.myInfo, this.client, this.test);
+        }).catch((err) => {
+            console.error('Failed to connect to Orderbook Server:', err?.message || err);
+        });
         // Listen for connection success
         this.socket.on('connect', () => {
             console.log(`Connected to Orderbook Server with ID: ${this.socket.id}`);
             this.myInfo.socketId = this.socket.id;
             orderbookSession = new OrderbookSession(this.socket, this.myInfo, this.client, this.test);
-            // Save the socket id to this.myInfo            
         });
-
-        /*this.socket.on('message', (raw) => {
-            try { console.log('[WS][raw]', typeof raw === 'string' ? raw : JSON.stringify(raw)); }
-            catch (_) {}
-        });*/
 
         // Listen for disconnect events
         this.socket.on('disconnect', (reason) => {
@@ -63,14 +103,13 @@ class ApiWrapper {
 
         // Listen for order save confirmation
         this.socket.on('order:saved', (orderUuid) => {
-            this.myOrders.push()
             console.log(`Order saved with UUID: ${orderUuid}`);
         });
 
         this.socket.on('order:canceled', (confirmation) => {
-                console.log('order canceled with id '+orderUuid)
-                this.myOrders.filter(order => order.id !== orderUuiD);
-                resolve(confirmation);
+            const canceledId = confirmation?.orderUuid || confirmation?.orderUUID || confirmation?.uuid || confirmation;
+            console.log('order canceled with id ' + canceledId);
+            this.myOrders = this.myOrders.filter(order => order.id !== canceledId && order.orderUuid !== canceledId && order.uuid !== canceledId);
         });
 
         // Listen for order errors
@@ -126,8 +165,8 @@ class ApiWrapper {
                     this._initializeSocket()
                 }
             }else{
-                this.delay(10000)
-                return this.init()
+                await this.delay(10000);
+                return this.init();
             }
 
             return {
@@ -359,9 +398,9 @@ async getUTXOBalances(address) {
     async getAllUTXOsForAddress(address){
         try {
         // Fetch the unspent outputs for the given address
-        return await client.cmd('listunspent', 0, 9999999, [address]);
+        return await this.listUnspent(0, 9999999, [address]);
         } catch (error) {
-            console.error('Error in getAllBalancesForAddress:', error.message || error);
+            console.error('Error in getAllUTXOsForAddress:', error.message || error);
             throw error;
         }
     }
@@ -392,17 +431,19 @@ async getUTXOBalances(address) {
             orderDetails.isLimitOrder = true;
             console.log(JSON.stringify(orderDetails))
             return new Promise((resolve, reject) => {
-                this.socket.emit('new-order', orderDetails);
-                this.socket.once('order:saved', (orderUuid) => {
-                    console.log('saving order '+JSON.stringify({details: orderDetails, id: orderUuid }))
-                    this.myOrders.push({details: orderDetails, id: orderUuid })
+                const onSaved = (orderUuid) => {
+                    this.socket.off('order:error', onError);
+                    this.myOrders.push({ details: orderDetails, id: orderUuid });
                     resolve(orderUuid);
-                });
-                this.socket.once('order:error', (error) => {
-                    console.log('making note of err with order '+orderUUID)
-                    //this.myOrders.push({details: orderDetails, id: orderUUID })
+                };
+                const onError = (error) => {
+                    this.socket.off('order:saved', onSaved);
+                    console.error('Error with order:', error?.message || error);
                     reject(error);
-                });
+                };
+                this.socket.once('order:saved', onSaved);
+                this.socket.once('order:error', onError);
+                this.socket.emit('new-order', orderDetails);
             });
         }else{
             console.log('Still loading orderbook server socket session')
@@ -421,20 +462,20 @@ async getUTXOBalances(address) {
             }));
 
             return new Promise((resolve, reject) => {
-                this.socket.emit('many-orders', ordersWithMeta);
-
-                // Listen for the "order:saved" event for confirmation
-                this.socket.once('order:saved', () => {
+                const onSaved = () => {
+                    this.socket.off('order:error', onError);
                     console.log('Batch of orders saved successfully');
-                    this.myOrders.push(...ordersWithMeta); // Save orders locally
-                    resolve(ordersWithMeta); // Resolve with the array of orders
-                });
-
-                // Handle errors for the batch
-                this.socket.once('order:error', (error) => {
+                    this.myOrders.push(...ordersWithMeta);
+                    resolve(ordersWithMeta);
+                };
+                const onError = (error) => {
+                    this.socket.off('order:saved', onSaved);
                     console.error('Error saving batch of orders:', error);
                     reject(error);
-                });
+                };
+                this.socket.once('order:saved', onSaved);
+                this.socket.once('order:error', onError);
+                this.socket.emit('many-orders', ordersWithMeta);
             });
         } else {
             console.log('Still loading orderbook server socket session');
@@ -456,14 +497,19 @@ async getUTXOBalances(address) {
 
     // Fetch the orderbook data through socket
     getOrderbookData(filter) {
+        if (!this.socket) return Promise.reject(new Error('Socket not connected'));
         return new Promise((resolve, reject) => {
-            this.socket.emit('update-orderbook', filter);
-            this.socket.once('orderbook-data', (data) => {
+            const onData = (data) => {
+                this.socket.off('order:error', onError);
                 resolve(data);
-            });
-            this.socket.once('order:error', (error) => {
+            };
+            const onError = (error) => {
+                this.socket.off('orderbook-data', onData);
                 reject(error);
-            });
+            };
+            this.socket.once('orderbook-data', onData);
+            this.socket.once('order:error', onError);
+            this.socket.emit('update-orderbook', filter);
         });
     }
 
@@ -472,7 +518,7 @@ async getUTXOBalances(address) {
         if (!this.socket) return Promise.reject(new Error('Socket not connected'));
         const id = (orderUUID && (orderUUID.orderUuid || orderUUID.uuid)) || orderUUID;
         const hit = this.myOrders.find(o => o.id === id || o.orderUuid === id || o.uuid === id || o?.details?.uuid === id);
-        if (!hit) throw new Error(`Order ${id} not found`);
+        if (!hit) return Promise.reject(new Error(`Order ${id} not found`));
         const details = hit.details ?? hit;
         const props = details.props ?? details.order?.props ?? {};
         // derive marketKey (spot or futures)
@@ -485,41 +531,51 @@ async getUTXOBalances(address) {
             (Number.isFinite(+f) && Number.isFinite(+d) ? ((+f < +d) ? `${+f}-${+d}` : `${+d}-${+f}`) : undefined));
 
         return new Promise((resolve, reject) => {
-            this.socket.once('order:canceled', (ack) => {
-            this.myOrders = this.myOrders.filter(o => o.id !== id && o.orderUuid !== id && o.uuid !== id);
-            resolve(ack ?? { orderUUID: id });
-            });
-            this.socket.once('order:error', reject);
+            const onCanceled = (ack) => {
+                this.socket.off('order:error', onError);
+                this.myOrders = this.myOrders.filter(o => o.id !== id && o.orderUuid !== id && o.uuid !== id);
+                resolve(ack ?? { orderUUID: id });
+            };
+            const onError = (err) => {
+                this.socket.off('order:canceled', onCanceled);
+                reject(err);
+            };
+            this.socket.once('order:canceled', onCanceled);
+            this.socket.once('order:error', onError);
             this.socket.emit('close-order', { orderUUID: id, ...(props && { props }), ...(marketKey && { marketKey }) });
         });
-        }
-
-   // Modified getSpotMarkets with error handling for undefined response
-   // Modified getSpotMarkets with safer logging
-    async getSpotMarkets() {
-            const response = await axios.get(`${this.apiUrl}/markets/spot/${this.network}`);
-            
-            // Log just the response data instead of the whole response
-            console.log('Spot Markets Response Data:', util.inspect(response.data, { depth: null }));
-
-           const payload = Array.isArray(response.data) ? response.data : response.data.data;
-        const markets = payload?.[0]?.markets;
-        if (markets){ return markets
-        }else{throw new Error('Invalid response format: spot markets not found')};
     }
 
-    // Modified getFuturesMarkets with safer logging
-    async getFuturesMarkets() {
-            const response = await axios.get(`${this.apiUrl}/markets/futures/${this.network}`);
-            
-            // Log just the response data instead of the whole response
-            //console.log('Futures Markets Response Data:', util.inspect(response.data, { depth: null }));
+    async getSpotMarkets() {
+        const net = encodeURIComponent(validateNetworkParam(this.network));
+        const response = await axios.get(`${this.apiUrl}/markets/spot/${net}`, {
+            timeout: HTTP_TIMEOUT_MS,
+            maxContentLength: MAX_HTTP_RESPONSE_BYTES,
+            maxBodyLength: MAX_HTTP_RESPONSE_BYTES,
+        });
 
-           
-           const payload = Array.isArray(response.data) ? response.data : response.data.data;
+        const payload = Array.isArray(response?.data) ? response.data : response?.data?.data;
         const markets = payload?.[0]?.markets;
-        if (markets){ return markets
-        }else{throw new Error('Invalid response format: futures markets not found')};
+        if (markets) {
+            return markets;
+        }
+        throw new Error('Invalid response format: spot markets not found');
+    }
+
+    async getFuturesMarkets() {
+        const net = encodeURIComponent(validateNetworkParam(this.network));
+        const response = await axios.get(`${this.apiUrl}/markets/futures/${net}`, {
+            timeout: HTTP_TIMEOUT_MS,
+            maxContentLength: MAX_HTTP_RESPONSE_BYTES,
+            maxBodyLength: MAX_HTTP_RESPONSE_BYTES,
+        });
+
+        const payload = Array.isArray(response?.data) ? response.data : response?.data?.data;
+        const markets = payload?.[0]?.markets;
+        if (markets) {
+            return markets;
+        }
+        throw new Error('Invalid response format: futures markets not found');
     }
 
     async checkSync(){
@@ -530,7 +586,10 @@ async getUTXOBalances(address) {
     }
 }
 
-module.exports = ApiWrapper
+module.exports = ApiWrapper;
+module.exports.ApiWrapper = ApiWrapper;
+module.exports.buildEndpoints = buildEndpoints;
+module.exports.validateNetworkParam = validateNetworkParam;
 // Example usage
 /*const api = new ApiWrapper('http://172.81.181.19', 9191);
 
