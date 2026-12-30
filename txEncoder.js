@@ -1,14 +1,57 @@
+'use strict';
+
 const BigNumber = require('bignumber.js');
 
 const marker = 'tl';
+const DELIMITER_RE = /[,;|\r\n\0]/;
+
+function assertSafeField(val, label, pattern = DELIMITER_RE) {
+    const str = String(val ?? '');
+    if (pattern.test(str)) {
+        throw new Error(`Invalid characters in TradeLayer field "${label}"`);
+    }
+    return str;
+}
+
+function assertNonNegInt36(val, label) {
+    const bn = new BigNumber(val);
+    if (!bn.isFinite() || bn.isNegative() || !bn.isInteger()) {
+        throw new RangeError(`Field "${label}" must be a non-negative integer`);
+    }
+    return bn.toString(36);
+}
+
+function assertNonNegFinite36(val, label) {
+    const bn = new BigNumber(val);
+    if (!bn.isFinite() || bn.isNegative()) {
+        throw new RangeError(`Field "${label}" must be a finite non-negative number`);
+    }
+    return bn.toString(36);
+}
+
+function scaleAmountBase36(val, label) {
+    const bn = new BigNumber(val);
+    if (!bn.isFinite() || bn.isNegative()) {
+        throw new RangeError(`Amount "${label}" must be a finite non-negative number`);
+    }
+    return bn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).toString(36);
+}
+
+function scaleAmountDecimalInt(val, label) {
+    const bn = new BigNumber(val);
+    if (!bn.isFinite() || bn.isNegative()) {
+        throw new RangeError(`Amount "${label}" must be a finite non-negative number`);
+    }
+    return bn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).toFixed(0);
+}
 
 const Encode = {
     // Encode Simple Token Issue Transaction
     encodeActivateTradeLayer(params) {
         const payload = [
-            params.txTypeToActivate.toString(36),
-            params.codeHash,
-            params.wasmHash
+            assertNonNegInt36(params.txTypeToActivate, 'txTypeToActivate'),
+            assertSafeField(params.codeHash, 'codeHash'),
+            assertSafeField(params.wasmHash, 'wasmHash')
         ];
         const txNumber = 0;  // Example starting tx type number
         return marker + txNumber.toString(36) + payload.join(',');
@@ -16,12 +59,13 @@ const Encode = {
 
     // Encode Token Issue Transaction
     encodeTokenIssue(params) {
+        const whitelists = Array.isArray(params.whitelists) ? params.whitelists : [];
         const payload = [
-            params.initialAmount.toString(36),
-            params.ticker,
-            params.whitelists.map(val => val.toString(36)).join(','),
+            assertNonNegFinite36(params.initialAmount, 'initialAmount'),
+            assertSafeField(params.ticker, 'ticker'),
+            whitelists.map(val => assertNonNegInt36(val, 'whitelist')).join(','),
             params.managed ? '1' : '0',
-            params.backupAddress,
+            assertSafeField(params.backupAddress, 'backupAddress'),
             params.nft ? '1' : '0'
         ];
         const txNumber = 1;
@@ -29,27 +73,33 @@ const Encode = {
     },
 
     // Encode Send Transaction
-   
     encodeSend(params){
         const { sendAll, address, propertyId, amount } = params;
 
-        if (sendAll) return `1;${address}`;
+        if (sendAll) {
+            return `1;${assertSafeField(address, 'address')}`;
+        }
 
         // Function to encode amounts using bimodal encoding
         const encodeAmount = (amt) => {
-            const scaledAmt = new BigNumber(amt).times(1e8);
-            const isWholeNumber = Boolean(amt%1==0);
-
-            return isWholeNumber
-                ? amt.toString(36)  // Normal base36 encoding
-                : scaledAmt.integerValue().toString(36) + '~';  // Base36 with `~` flag
+            const bn = new BigNumber(amt);
+            if (!bn.isFinite() || bn.isNegative()) {
+                throw new RangeError(`Invalid send amount: ${amt}`);
+            }
+            if (bn.isInteger()) {
+                return bn.toString(36);  // Normal base36 encoding
+            }
+            return bn.times(1e8).integerValue(BigNumber.ROUND_FLOOR).toString(36) + '~';  // Base36 with `~` flag
         };
 
         if (Array.isArray(propertyId) && Array.isArray(amount)) {
+            if (propertyId.length !== amount.length) {
+                throw new Error('propertyId and amount arrays must have the same length');
+            }
             const payload = [
                 '0',
                 '',
-                propertyId.map(id => id.toString(36)).join(','),
+                propertyId.map(id => assertNonNegInt36(id, 'propertyId')).join(','),
                 amount.map(encodeAmount).join(',')
             ];
             return payload.join(';');
@@ -57,8 +107,8 @@ const Encode = {
             const amountValue = Array.isArray(amount) ? amount[0] : amount;
             const payload = [
                 '0',
-                address,
-                propertyId.toString(36),
+                assertSafeField(address, 'address'),
+                assertNonNegInt36(propertyId, 'propertyId'),
                 encodeAmount(amountValue)
             ];
             const txNumber = 2;
@@ -70,25 +120,28 @@ const Encode = {
     // Helper function to encode property ID
     encodePropertyId(propertyId) {
         if (typeof propertyId === 'string' && propertyId.startsWith('s-')) {
-            const [_, collateralId, contractId] = propertyId.split('-');
-            const encodedCollateralId = parseInt(collateralId).toString(36);
-            const encodedContractId = parseInt(contractId).toString(36);
+            const parts = propertyId.split('-');
+            if (parts.length !== 3) {
+                throw new Error(`Invalid synthetic propertyId: ${propertyId}`);
+            }
+            const encodedCollateralId = assertNonNegInt36(parts[1], 'collateralId');
+            const encodedContractId = assertNonNegInt36(parts[2], 'contractId');
             return `s-${encodedCollateralId}-${encodedContractId}`;
         } else {
-            return propertyId.toString(36);
+            return assertNonNegInt36(propertyId, 'propertyId');
         }
     },
 
     // Encode Trade Token for UTXO Transaction
     encodeTradeTokenForUTXO(params) {
-        const amount = new BigNumber(params.amountOffered).times(1e8).toString(36);
+        const amount = scaleAmountBase36(params.amountOffered, 'amountOffered');
         const payload = [
-            params.propertyId.toString(36),
+            assertNonNegInt36(params.propertyId, 'propertyId'),
             amount,
-            params.columnA,
-            params.satsExpected.toString(36),
-            params.tokenOutput,
-            params.payToAddress
+            assertSafeField(params.columnA, 'columnA'),
+            assertNonNegFinite36(params.satsExpected, 'satsExpected'),
+            assertSafeField(params.tokenOutput, 'tokenOutput'),
+            assertSafeField(params.payToAddress, 'payToAddress')
         ].join(',');
         const txNumber = 3;
         return marker + txNumber.toString(36) + payload;
@@ -96,10 +149,11 @@ const Encode = {
 
     // Encode Commit Token Transaction
     encodeCommit(params) {
-        const amount = new BigNumber(params.amount).times(1e8).toString(36);
-        const channelAddress = params.channelAddress.length > 42 ? `ref:${params.ref || 0}` : params.channelAddress;
+        const amount = scaleAmountBase36(params.amount, 'amount');
+        const safeAddr = assertSafeField(params.channelAddress, 'channelAddress');
+        const channelAddress = safeAddr.length > 42 ? `ref:${assertNonNegInt36(params.ref || 0, 'ref')}` : safeAddr;
         const payload = [
-            params.propertyId.toString(36),
+            assertNonNegInt36(params.propertyId, 'propertyId'),
             amount,
             channelAddress
         ].join(',');
@@ -109,11 +163,11 @@ const Encode = {
 
     // Encode On-chain Token for Token Transaction
     encodeOnChainTokenForToken(params) {
-        const amountOffered = new BigNumber(params.amountOffered).times(1e8).toString(36);
-        const amountExpected = new BigNumber(params.amountExpected).times(1e8).toString(36);
+        const amountOffered = scaleAmountBase36(params.amountOffered, 'amountOffered');
+        const amountExpected = scaleAmountBase36(params.amountExpected, 'amountExpected');
         const payload = [
-            params.propertyIdOffered.toString(36),
-            params.propertyIdDesired.toString(36),
+            assertNonNegInt36(params.propertyIdOffered, 'propertyIdOffered'),
+            assertNonNegInt36(params.propertyIdDesired, 'propertyIdDesired'),
             amountOffered,
             amountExpected,
             params.stop ? '1' : '0',
@@ -128,18 +182,22 @@ const Encode = {
         let encodedTx = params.isContract ? `1` : `0`;
 
         if (params.isContract) {
-            encodedTx += `,${params.contractId.toString(36)},${params.cancelAll ? 1 : 0}`;
+            encodedTx += `,${assertNonNegInt36(params.contractId, 'contractId')},${params.cancelAll ? 1 : 0}`;
         } else {
-            encodedTx += `,${params.offeredPropertyId.toString(36)},${params.desiredPropertyId.toString(36)},${params.cancelAll ? 1 : 0}`;
+            encodedTx += `,${assertNonNegInt36(params.offeredPropertyId, 'offeredPropertyId')},${assertNonNegInt36(params.desiredPropertyId, 'desiredPropertyId')},${params.cancelAll ? 1 : 0}`;
         }
 
         if (params.cancelParams && params.cancelParams.price !== undefined) {
-            const priceEncoded = params.isContract ? params.cancelParams.price.toString(36) : new BigNumber(params.cancelParams.price).times(8).toString(36);
-            encodedTx += `,${priceEncoded},${params.cancelParams.side.toString(36)}`;
+            const priceBn = new BigNumber(params.cancelParams.price);
+            if (!priceBn.isFinite() || priceBn.isNegative()) {
+                throw new RangeError('Invalid cancel price');
+            }
+            const priceEncoded = params.isContract ? priceBn.toString(36) : priceBn.times(8).toString(36);
+            encodedTx += `,${priceEncoded},${assertNonNegInt36(params.cancelParams.side, 'side')}`;
         }
 
         if (params.cancelParams && params.cancelParams.txid) {
-            encodedTx += `,${params.cancelParams.txid}`;
+            encodedTx += `,${assertSafeField(params.cancelParams.txid, 'txid')}`;
         }
 
         const txNumber = 6;
@@ -148,10 +206,10 @@ const Encode = {
 
     encodeCreateWhitelist: (params) => {
         const payload = [
-            params.backupAddress,
-            params.name,
-            params.url,
-            params.description
+            assertSafeField(params.backupAddress, 'backupAddress'),
+            assertSafeField(params.name, 'name'),
+            assertSafeField(params.url, 'url'),
+            assertSafeField(params.description, 'description')
         ];
         const txNumber = 7;  // Transaction type 7
         return marker + txNumber.toString(36) + payload.join(',');
@@ -160,11 +218,11 @@ const Encode = {
     // Transaction type 8: Encode Update Whitelist Admin Transaction
     encodeUpdateAdmin: (params) => {
         const payload = [
-            params.newAddress,
+            assertSafeField(params.newAddress, 'newAddress'),
             params.whitelist ? '1' : '0',
             params.oracle ? '1' : '0',
             params.token ? '1' : '0',
-            params.id.toString(36),
+            assertNonNegInt36(params.id, 'id'),
             params.updateBackup ? '1' : '0'
         ];
         const txNumber = 8;  // Transaction type 8
@@ -174,24 +232,24 @@ const Encode = {
     // Transaction type 9: Encode Issue Attestation Transaction
     encodeIssueOrRevokeAttestation: (params) => {
         const payload = [
-            params.revoke,
-            params.id,
-            params.targetAddress,
-            params.metaData
+            assertSafeField(params.revoke, 'revoke'),
+            assertSafeField(params.id, 'id'),
+            assertSafeField(params.targetAddress, 'targetAddress'),
+            assertSafeField(params.metaData, 'metaData')
         ];
         const txNumber = 9;  // Transaction type 9
         return marker + txNumber.toString(36) + payload.join(',');
     },
 
-    // Transaction type 10: Encode Revoke Attestation Transaction
+    // Transaction type 10: Encode AMM Pool Transaction
     encodeAMMPool: (params) => {
         const payload = [
-            params.isRedeem, 
-            params.isContract, 
-            params.id, 
-            params.amount, 
-            params.id2, 
-            params.amount2,
+            assertSafeField(params.isRedeem, 'isRedeem'),
+            assertSafeField(params.isContract, 'isContract'),
+            assertSafeField(params.id, 'id'),
+            assertSafeField(params.amount, 'amount'),
+            assertSafeField(params.id2, 'id2'),
+            assertSafeField(params.amount2, 'amount2'),
         ];
         const txNumber = 10;  // Transaction type 10
         return marker + txNumber.toString(36) + payload.join(',');
@@ -199,12 +257,13 @@ const Encode = {
 
     // Transaction type 11: Encode Create Oracle Transaction
     encodeCreateOracle: (params) => {
+        const whitelists = Array.isArray(params.whitelists) ? params.whitelists : [];
         const payload = [
-            params.ticker,
-            params.url,
-            params.backupAddress,
-            params.whitelists.map(whitelist => whitelist.toString(36)).join(','),
-            params.lag.toString(36)
+            assertSafeField(params.ticker, 'ticker'),
+            assertSafeField(params.url, 'url'),
+            assertSafeField(params.backupAddress, 'backupAddress'),
+            whitelists.map(whitelist => assertNonNegInt36(whitelist, 'whitelist')).join(','),
+            assertNonNegInt36(params.lag, 'lag')
         ];
         const txNumber = 11;  // Transaction type 11
         return marker + txNumber.toString(36) + payload.join(',');
@@ -212,11 +271,11 @@ const Encode = {
 
     // Transaction type 12: Encode Grant Managed Token Transaction
     encodeGrantManagedToken: (params) => {
-        const amountGranted = new BigNumber(params.amountGranted).times(1e8).toString(36);
+        const amountGranted = scaleAmountBase36(params.amountGranted, 'amountGranted');
         const payload = [
-            params.propertyid.toString(36),
+            assertNonNegInt36(params.propertyid, 'propertyid'),
             amountGranted,
-            params.addressToGrantTo
+            assertSafeField(params.addressToGrantTo, 'addressToGrantTo')
         ];
         const txNumber = 12;  // Transaction type 12
         return marker + txNumber.toString(36) + payload.join(',');
@@ -224,11 +283,11 @@ const Encode = {
 
     // Transaction type 13: Encode Redeem Managed Token Transaction
     encodeRedeemManagedToken: (params) => {
-        const amountGranted = new BigNumber(params.amountGranted).times(1e8).toString(36);
+        const amountGranted = scaleAmountBase36(params.amountGranted, 'amountGranted');
         const payload = [
-            params.propertyid.toString(36),
+            assertNonNegInt36(params.propertyid, 'propertyid'),
             amountGranted,
-            params.addressToGrantTo
+            assertSafeField(params.addressToGrantTo, 'addressToGrantTo')
         ];
         const txNumber = 13;  // Transaction type 13
         return marker + txNumber.toString(36) + payload.join(',');
@@ -237,17 +296,17 @@ const Encode = {
     // Transaction type 14: Encode Publish Oracle Data Transaction
     encodePublishOracleData: (params) => {
         const payload = [
-            params.oracleid.toString(36),
-            params.price.toString(36)
+            assertNonNegInt36(params.oracleid, 'oracleid'),
+            assertNonNegFinite36(params.price, 'price')
         ];
         if (params.high !== undefined) {
-            payload.push(params.high.toString(36));
+            payload.push(assertNonNegFinite36(params.high, 'high'));
         }
         if (params.low !== undefined) {
-            payload.push(params.low.toString(36));
+            payload.push(assertNonNegFinite36(params.low, 'low'));
         }
         if (params.close !== undefined) {
-            payload.push(params.close.toString(36));
+            payload.push(assertNonNegFinite36(params.close, 'close'));
         }
         const txNumber = 14;  // Transaction type 14
         return marker + txNumber.toString(36) + payload.join(',');
@@ -256,23 +315,24 @@ const Encode = {
     // Transaction type 15: Encode Close Oracle Transaction
     encodeCloseOracle: (id) => {
         const txNumber = 15;  // Transaction type 15
-        return marker + txNumber.toString(36) + id.toString(36); // No other parameters
+        return marker + txNumber.toString(36) + assertNonNegInt36(id, 'oracleId'); // No other parameters
     },
 
     // Transaction type 16: Encode Create Future Contract Series Transaction
     encodeCreateFutureContractSeries: (params) => {
+        const onChainData = Array.isArray(params.onChainData) ? params.onChainData : [];
         const payload = [
             params.native ? '1' : '0',
-            params.underlyingOracleId.toString(36),
-            params.onChainData.map(data => `${data[0].toString(36)}:${data[1].toString(36)}`).join(';'),
-            params.notionalPropertyId.toString(36),
-            params.notionalValue.toString(36),
-            params.collateralPropertyId.toString(36),
-            params.leverage,
-            params.expiryPeriod !== undefined ? params.expiryPeriod.toString(36) : '0',
-            params.series.toString(36),
+            assertNonNegInt36(params.underlyingOracleId, 'underlyingOracleId'),
+            onChainData.map(data => `${assertNonNegInt36(data[0], 'onChainData[0]')}:${assertNonNegInt36(data[1], 'onChainData[1]')}`).join(';'),
+            assertNonNegInt36(params.notionalPropertyId, 'notionalPropertyId'),
+            assertNonNegFinite36(params.notionalValue, 'notionalValue'),
+            assertNonNegInt36(params.collateralPropertyId, 'collateralPropertyId'),
+            assertSafeField(params.leverage, 'leverage'),
+            params.expiryPeriod !== undefined ? assertNonNegInt36(params.expiryPeriod, 'expiryPeriod') : '0',
+            assertNonNegInt36(params.series, 'series'),
             params.inverse ? '1' : '0',
-            params.fee !== undefined ? params.fee ? '1' : '0' : '0'
+            params.fee !== undefined ? (params.fee ? '1' : '0') : '0'
         ];
         const txNumber = 16;  // Transaction type 16
         return marker + txNumber.toString(36) + payload.join(',');
@@ -281,8 +341,8 @@ const Encode = {
     // Transaction type 17: Encode Exercise Derivative Transaction
     encodeExerciseDerivative: (params) => {
         const payload = [
-            params.derivativeContractId.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.derivativeContractId, 'derivativeContractId'),
+            assertNonNegFinite36(params.amount, 'amount'),
         ];
         const txNumber = 17;  // Transaction type 17
         return marker + txNumber.toString(36) + payload.join(',');
@@ -291,9 +351,9 @@ const Encode = {
     // Transaction type 18: Encode Trade Contract On-chain Transaction
     encodeTradeContractOnchain: (params) => {
         const payload = [
-            params.contractId.toString(36),
-            params.price.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.contractId, 'contractId'),
+            assertNonNegFinite36(params.price, 'price'),
+            assertNonNegFinite36(params.amount, 'amount'),
             params.sell ? '1' : '0',
             params.insurance ? '1' : '0',
             params.reduce ? '1' : '0',
@@ -307,11 +367,11 @@ const Encode = {
     // Transaction type 19: Encode Trade Contract in Channel Transaction
     encodeTradeContractChannel: (params) => {
         const payload = [
-            params.contractId.toString(36),
-            params.price.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.contractId, 'contractId'),
+            assertNonNegFinite36(params.price, 'price'),
+            assertNonNegFinite36(params.amount, 'amount'),
             params.columnAIsSeller ? '1' : '0',
-            params.expiryBlock.toString(36),
+            assertNonNegInt36(params.expiryBlock, 'expiryBlock'),
             params.insurance ? '1' : '0',
         ];
         const txNumber = 19;  // Transaction type 19
@@ -320,15 +380,15 @@ const Encode = {
 
     // Transaction type 20: Encode Trade Tokens in Channel Transaction
     encodeTradeTokensChannel: (params) => {
-        const amountOffered = new BigNumber(params.amountOffered1).times(1e8).toNumber();
-        const amountDesired = new BigNumber(params.amountDesired2).times(1e8).toNumber();
+        const amountOffered = scaleAmountBase36(params.amountOffered1, 'amountOffered1');
+        const amountDesired = scaleAmountBase36(params.amountDesired2, 'amountDesired2');
         const payload = [
-            params.propertyId1.toString(36),
-            params.propertyId2.toString(36),
-            amountOffered.toString(36),
-            amountDesired.toString(36),
+            assertNonNegInt36(params.propertyId1, 'propertyId1'),
+            assertNonNegInt36(params.propertyId2, 'propertyId2'),
+            amountOffered,
+            amountDesired,
             params.columnAIsOfferer ? '1' : '0',
-            params.expiryBlock.toString(36),
+            assertNonNegInt36(params.expiryBlock, 'expiryBlock'),
         ];
         const txNumber = 20;  // Transaction type 20
         return marker + txNumber.toString(36) + payload.join(',');
@@ -336,21 +396,23 @@ const Encode = {
 
     // Transaction type 21: Encode Withdrawal Transaction
     encodeWithdrawal: (params) => {
-        const amounts = new BigNumber(params.amountOffered).times(1e8).toNumber().toString();
-        const withdrawAll = params.withdrawAll;
-        const propertyIds = params.propertyId.toString(36);
-        const column = params.column; // 0 is A, 1 is B
-        const payload = [withdrawAll, propertyIds, amounts, column, params.channelAddress];
+        const amounts = scaleAmountDecimalInt(params.amountOffered, 'amountOffered');
+        const withdrawAll = assertSafeField(params.withdrawAll, 'withdrawAll');
+        const propertyIds = assertNonNegInt36(params.propertyId, 'propertyId');
+        const column = assertSafeField(params.column, 'column'); // 0 is A, 1 is B
+        const channelAddress = assertSafeField(params.channelAddress, 'channelAddress');
+        const payload = [withdrawAll, propertyIds, amounts, column, channelAddress];
         const txNumber = 21;  // Transaction type 21
         return marker + txNumber.toString(36) + payload.join(',');
     },
 
     // Transaction type 22: Encode Transfer Transaction
     encodeTransfer: (params) => {
-        const propertyId = params.propertyId.toString(36);
-        const amounts = new BigNumber(params.amount).times(1e8).toString(36);
+        const propertyId = assertNonNegInt36(params.propertyId, 'propertyId');
+        const amounts = scaleAmountBase36(params.amount, 'amount');
         const isColumnA = params.isColumnA ? 1 : 0;
-        const destinationAddr = params.destinationAddr.length > 42 ? `ref:${params.ref || 0}` : params.destinationAddr; // Handle long multisig addresses
+        const safeDest = assertSafeField(params.destinationAddr, 'destinationAddr');
+        const destinationAddr = safeDest.length > 42 ? `ref:${assertNonNegInt36(params.ref || 0, 'ref')}` : safeDest; // Handle long multisig addresses
         const payload = [propertyId, amounts, isColumnA, destinationAddr];
         const txNumber = 22;  // Transaction type 22
         return marker + txNumber.toString(36) + payload.join(',');
@@ -359,14 +421,14 @@ const Encode = {
     // Transaction type 23: Encode Settle Channel PNL Transaction
     encodeSettleChannelPNL: (params) => {
         const payload = [
-            params.txidNeutralized,
-            params.contractId.toString(36),
-            params.amountCancelled.toString(36),
-            params.propertyId.toString(36),
-            params.amountSettled.toString(36),
+            assertSafeField(params.txidNeutralized, 'txidNeutralized'),
+            assertNonNegInt36(params.contractId, 'contractId'),
+            assertNonNegFinite36(params.amountCancelled, 'amountCancelled'),
+            assertNonNegInt36(params.propertyId, 'propertyId'),
+            assertNonNegFinite36(params.amountSettled, 'amountSettled'),
             params.close ? '1' : '0',
-            params.propertyId2 ? params.propertyId2.toString(36) : '0',
-            params.amountDelivered ? params.amountDelivered.toString(36) : '0',
+            params.propertyId2 ? assertNonNegInt36(params.propertyId2, 'propertyId2') : '0',
+            params.amountDelivered ? assertNonNegFinite36(params.amountDelivered, 'amountDelivered') : '0',
         ];
         const txNumber = 23;  // Transaction type 23
         return marker + txNumber.toString(36) + payload.join(',');
@@ -375,9 +437,9 @@ const Encode = {
     // Transaction type 24: Encode Mint Synthetic Transaction
     encodeMintSynthetic: (params) => {
         const payload = [
-            params.propertyIdUsed.toString(36),
-            params.contractIdUsed.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.propertyIdUsed, 'propertyIdUsed'),
+            assertNonNegInt36(params.contractIdUsed, 'contractIdUsed'),
+            assertNonNegFinite36(params.amount, 'amount'),
         ];
         const txNumber = 24;  // Transaction type 24
         return marker + txNumber.toString(36) + payload.join(',');
@@ -386,9 +448,9 @@ const Encode = {
     // Transaction type 25: Encode Redeem Synthetic Transaction
     encodeRedeemSynthetic: (params) => {
         const payload = [
-            params.propertyIdUsed.toString(36),
-            params.contractIdUsed.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.propertyIdUsed, 'propertyIdUsed'),
+            assertNonNegInt36(params.contractIdUsed, 'contractIdUsed'),
+            assertNonNegFinite36(params.amount, 'amount'),
         ];
         const txNumber = 25;  // Transaction type 25
         return marker + txNumber.toString(36) + payload.join(',');
@@ -397,19 +459,19 @@ const Encode = {
     // Transaction type 26: Encode Pay to Tokens Transaction
     encodePayToTokens: (params) => {
         const payload = [
-            params.propertyIdTarget.toString(36),
-            params.propertyIdUsed.toString(36),
-            params.amount.toString(36),
+            assertNonNegInt36(params.propertyIdTarget, 'propertyIdTarget'),
+            assertNonNegInt36(params.propertyIdUsed, 'propertyIdUsed'),
+            assertNonNegFinite36(params.amount, 'amount'),
         ];
         const txNumber = 26;  // Transaction type 26
         return marker + txNumber.toString(36) + payload.join(',');
     },
 
-      // Transaction type 27: Encode Create Option Chain Transaction
+    // Transaction type 27: Encode Create Option Chain Transaction
     encodeCreateOptionChain: (params) => {
         const payload = [
-            params.contractSeriesId.toString(36),
-            params.strikePercentInterval.toString(36),
+            assertNonNegInt36(params.contractSeriesId, 'contractSeriesId'),
+            assertNonNegFinite36(params.strikePercentInterval, 'strikePercentInterval'),
             params.europeanStyle ? '1' : '0',
         ];
         const txNumber = 27;  // Transaction type 27
@@ -419,12 +481,12 @@ const Encode = {
     // Transaction type 28: Encode Trade Bai Urbun Transaction
     encodeTradeBaiUrbun: (params) => {
         const payload = [
-            params.propertyIdDownPayment.toString(36),
-            params.propertyIdToBeSold.toString(36),
-            params.price.toString(36),
-            params.amount.toString(36),
-            params.expiryBlock.toString(36),
-            params.tradeExpiryBlock.toString(36),
+            assertNonNegInt36(params.propertyIdDownPayment, 'propertyIdDownPayment'),
+            assertNonNegInt36(params.propertyIdToBeSold, 'propertyIdToBeSold'),
+            assertNonNegFinite36(params.price, 'price'),
+            assertNonNegFinite36(params.amount, 'amount'),
+            assertNonNegInt36(params.expiryBlock, 'expiryBlock'),
+            assertNonNegInt36(params.tradeExpiryBlock, 'tradeExpiryBlock'),
         ];
         const txNumber = 28;  // Transaction type 28
         return marker + txNumber.toString(36) + payload.join(',');
@@ -433,14 +495,14 @@ const Encode = {
     // Transaction type 29: Encode Trade Murabaha Transaction
     encodeTradeMurabaha: (params) => {
         const payload = [
-            params.propertyIdDownPayment.toString(36),
-            params.downPaymentPercent.toString(36),
-            params.propertyIdToBeSold.toString(36),
-            params.price.toString(36),
-            params.amount.toString(36),
-            params.expiryBlock.toString(36),
-            params.installmentInterval.toString(36),
-            params.tradeExpiryBlock.toString(36),
+            assertNonNegInt36(params.propertyIdDownPayment, 'propertyIdDownPayment'),
+            assertNonNegFinite36(params.downPaymentPercent, 'downPaymentPercent'),
+            assertNonNegInt36(params.propertyIdToBeSold, 'propertyIdToBeSold'),
+            assertNonNegFinite36(params.price, 'price'),
+            assertNonNegFinite36(params.amount, 'amount'),
+            assertNonNegInt36(params.expiryBlock, 'expiryBlock'),
+            assertNonNegInt36(params.installmentInterval, 'installmentInterval'),
+            assertNonNegInt36(params.tradeExpiryBlock, 'tradeExpiryBlock'),
         ];
         const txNumber = 29;  // Transaction type 29
         return marker + txNumber.toString(36) + payload.join(',');
@@ -449,10 +511,10 @@ const Encode = {
     // Transaction type 30: Encode Issue Invoice Transaction
     encodeIssueInvoice: (params) => {
         const payload = [
-            params.propertyIdToReceivePayment.toString(36),
-            params.amount.toString(36),
-            params.dueDateBlock.toString(36),
-            params.optionalPropertyIdCollateral ? params.optionalPropertyIdCollateral.toString(36) : '0',
+            assertNonNegInt36(params.propertyIdToReceivePayment, 'propertyIdToReceivePayment'),
+            assertNonNegFinite36(params.amount, 'amount'),
+            assertNonNegInt36(params.dueDateBlock, 'dueDateBlock'),
+            params.optionalPropertyIdCollateral ? assertNonNegInt36(params.optionalPropertyIdCollateral, 'optionalPropertyIdCollateral') : '0',
             params.receivesPayToToken ? '1' : '0',
         ];
         const txNumber = 30;  // Transaction type 30
@@ -461,23 +523,25 @@ const Encode = {
 
     // Transaction type 31: Encode Batch Move Zk Rollup Transaction
     encodeBatchMoveZkRollup: (params) => {
-        // Assuming params.payments is an array of payment objects
-        const paymentsPayload = params.payments.map(payment => {
+        const payments = Array.isArray(params.payments) ? params.payments : [];
+        const paymentsPayload = payments.map(payment => {
             const paymentDetails = [
-                payment.fromAddress,
-                payment.propertyIds.map(id => id.toString(36)).join(':'),
-                payment.amounts.map(amt => amt.toString(36)).join(':'),
-                payment.toAddress,
-                payment.sentPropertyIds.map(id => id.toString(36)).join(':'),
-                payment.sentAmounts.map(amt => amt.toString(36)).join(':'),
+                assertSafeField(payment.fromAddress, 'fromAddress', /[,;:|/\r\n\0]/),
+                payment.propertyIds.map(id => assertNonNegInt36(id, 'propertyId')).join(':'),
+                payment.amounts.map(amt => assertNonNegFinite36(amt, 'amount')).join(':'),
+                assertSafeField(payment.toAddress, 'toAddress', /[,;:|/\r\n\0]/),
+                payment.sentPropertyIds.map(id => assertNonNegInt36(id, 'sentPropertyId')).join(':'),
+                payment.sentAmounts.map(amt => assertNonNegFinite36(amt, 'sentAmount')).join(':'),
             ];
             return paymentDetails.join(',');
         }).join(';');
+        const miscLogicStr = assertSafeField(JSON.stringify(params.miscLogic ?? null), 'miscLogic', /[|\r\n\0]/);
+        const miscDataStr = assertSafeField(JSON.stringify(params.miscData ?? null), 'miscData', /[|\r\n\0]/);
         const payload = [
-            params.proof,
+            assertSafeField(params.proof, 'proof', /[|\r\n\0]/),
             paymentsPayload,
-            JSON.stringify(params.miscLogic),
-            JSON.stringify(params.miscData),
+            miscLogicStr,
+            miscDataStr,
         ];
         const txNumber = 31;  // Transaction type 31
         return marker + txNumber.toString(36) + payload.join('|');
@@ -486,14 +550,14 @@ const Encode = {
     // Transaction type 32: Encode Publish New Transaction Type
     encodePublishNewTx: (params) => {
         const txNumber = 32;  // Transaction type 32
-        return marker + txNumber.toString(36) + params.ordinalRevealJSON; // Assuming this is a JSON string
+        return marker + txNumber.toString(36) + assertSafeField(params.ordinalRevealJSON, 'ordinalRevealJSON', /[\r\n\0]/);
     },
 
     // Transaction type 33: Encode Create Derivative of LRC20 or RGB
     encodeColoredCoin: (params) => {
         const payload = [
-            params.lrc20TokenSeriesId1.toString(36),
-            params.lrc20TokenSeriesId2.toString(36),
+            assertNonNegInt36(params.lrc20TokenSeriesId1, 'lrc20TokenSeriesId1'),
+            assertNonNegInt36(params.lrc20TokenSeriesId2, 'lrc20TokenSeriesId2'),
             params.rgb ? '1' : '0',
         ];
         const txNumber = 33;  // Transaction type 33
@@ -503,11 +567,11 @@ const Encode = {
     // Transaction type 34: Encode Register OP_CTV Covenant
     encodeRegisterOPCTVCovenant: (params) => {
         const payload = [
-            params.redeem,
-            params.txid,
-            params.associatedPropertyId1 ? params.associatedPropertyId1.toString(36) : '0',
-            params.associatedPropertyId2 ? params.associatedPropertyId2.toString(36) : '0',
-            params.covenantType.toString(36),
+            assertSafeField(params.redeem, 'redeem'),
+            assertSafeField(params.txid, 'txid'),
+            params.associatedPropertyId1 ? assertNonNegInt36(params.associatedPropertyId1, 'associatedPropertyId1') : '0',
+            params.associatedPropertyId2 ? assertNonNegInt36(params.associatedPropertyId2, 'associatedPropertyId2') : '0',
+            assertNonNegInt36(params.covenantType, 'covenantType'),
         ];
         const txNumber = 34;  // Transaction type 34
         return marker + txNumber.toString(36) + payload.join(',');
@@ -516,9 +580,9 @@ const Encode = {
     // Transaction type 35: Encode Cross TL Chain Bridging Transaction
     encodeCrossLayerBridge: (params) => {
         const payload = [
-            params.propertyId.toString(36),
-            params.amount.toString(36),
-            params.destinationAddr
+            assertNonNegInt36(params.propertyId, 'propertyId'),
+            assertNonNegFinite36(params.amount, 'amount'),
+            assertSafeField(params.destinationAddr, 'destinationAddr')
         ];
         const txNumber = 35;  // Transaction type 35
         return marker + txNumber.toString(36) + payload.join(',');

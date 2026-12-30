@@ -1,38 +1,45 @@
-const litecoinClient = require('./litecoinClient');  // Adjust path if necessary
+'use strict';
+
+const util = require('util');
+const { createLitecoinClient } = require('./client.js');
 
 /**
- * Promisified version of the verifymessage RPC call
+ * Verify a signed message using the node's verifymessage RPC call.
+ * Fails closed (returns false) on invalid inputs or RPC errors.
+ *
  * @param {string} address - The address that signed the message.
- * @param {string} signature - The signature to verify.
+ * @param {string} signature - The base64 signature to verify.
  * @param {string} message - The original message that was signed.
- * @returns {Promise<boolean>} - Resolves to `true` if signature is valid, `false` otherwise.
+ * @param {object} [rpcClient] - Optional injected RPC client.
+ * @returns {Promise<boolean>}
  */
-const verifyMessageAsync = util.promisify(client.cmd.bind(client,'verifymessage'));
-
-const verifySignature = async (address, signature, message) => {
+const verifySignature = async (address, signature, message, rpcClient = null) => {
+    if (
+        typeof address !== 'string' || address.length === 0 ||
+        typeof signature !== 'string' || signature.length === 0 ||
+        typeof message !== 'string'
+    ) {
+        return false;
+    }
     try {
-        // Making the RPC call using litecoinClient
-        const result = await verifymessageAsync([address, signature, message]);
-
-        // Check if the result is true (valid signature)
-        if (result === true) {
-            console.log(`Signature is valid for address: ${address}`);
-            return true;
-        } else {
-            console.log(`Signature is invalid for address: ${address}`);
-            return false;
-        }
+        const client = rpcClient || createLitecoinClient(true);
+        const verifyMessageAsync = util.promisify(client.cmd.bind(client, 'verifymessage'));
+        const result = await verifyMessageAsync(address, signature, message);
+        return result === true;
     } catch (error) {
-        console.error(`Error verifying signature: ${error}`);
+        console.error(`Error verifying signature: ${error?.message || error}`);
         return false;
     }
 };
 
-// Example Usage
-(async () => {
-    const address = 'tltc1ql9yqzpe0ce0ccdwmyd3lwkqr794fm22tmhe7mn';
-    const signature = 'H1t+P0w0u1kQOpS7LCUsTtT...';  // Example signature
-    const message = 'Hello, Litecoin!';
-    
-    await verifySignature(address, signature, message);
-})();
+module.exports = { verifySignature };
+
+if (require.main === module) {
+    (async () => {
+        const address = process.env.VERIFY_ADDRESS || '';
+        const signature = process.env.VERIFY_SIGNATURE || '';
+        const message = process.env.VERIFY_MESSAGE || '';
+        const ok = await verifySignature(address, signature, message);
+        console.log(`Signature valid: ${ok}`);
+    })();
+}

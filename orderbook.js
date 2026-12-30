@@ -1,3 +1,4 @@
+const util = require('util')
 const SellSwapper = require('./seller.js')
 const BuySwapper = require('./buyer.js')
 const BigNumber = require('bignumber.js')
@@ -52,7 +53,6 @@ class OrderbookSession {
     // Handle new orders
     handleNewOrders() {
         this.socket.on('new-order', (newOrderData) => {
-            console.log('socket in new order '+JSON.stringify(this.socket)+' '+this.socket)
             console.log('New Order:', newOrderData);
             // You can update the UI or alert the user about new orders
         });
@@ -82,29 +82,33 @@ class OrderbookSession {
    // Handle matched orders and initiate trade swaps
         handleOrderMatches() {
             this.socket.on('new-channel', async (swapConfig) => {
-                const tradeInfo = swapConfig?.tradeInfo;
-                console.log('inside handleOrderMatches on algo '+JSON.stringify(swapConfig))
-                if (!tradeInfo?.buyer || !tradeInfo?.seller) {
-                  return;
+                if (!swapConfig || typeof swapConfig !== 'object') return;
+                const tradeInfo = swapConfig.tradeInfo;
+                if (!tradeInfo?.buyer?.keypair?.address || !tradeInfo?.seller?.keypair?.address) {
+                    return;
                 }
-
-                //console.log('swap config '+JSON.stringify(swapConfig))
-                if(!swapConfig.tradeInfo.buyer||!swapConfig.tradeInfo.seller){return}
                 try {
-                    const { tradeInfo, isBuyer } = swapConfig; // Extract the relevant trade info and buyer/seller flag
-                    const { buyer, seller, props, type } = tradeInfo; // Get buyer/seller info and trade properties
-                    
-                    console.log('new channel match '+JSON.stringify(swapConfig)+' trade info'+JSON.stringify(tradeInfo))
-                    // Make sure the buyer/seller addresses are properly matched
-                    console.log('my address'+this.myInfo.keypair.address, +' buyer.address '+buyer.keypair.address+' seller.address '+seller.keypair.address)
-                    if(!this.myInfo.keypair.address){
-                       const address =  await this.getUTXOBalances()
-                       if(!address||!this.myInfo.keypair.address){console.log('houston we have a problem')}
+                    const { buyer, seller, type } = tradeInfo;
+                    const buyerAddr = buyer.keypair.address;
+                    const sellerAddr = seller.keypair.address;
+                    if (typeof buyerAddr !== 'string' || typeof sellerAddr !== 'string' || buyerAddr === sellerAddr) {
+                        console.warn('Invalid or self-matched swap addresses; ignoring match.');
+                        return;
                     }
-                    if (this.myInfo.keypair.address === buyer.keypair.address){
+
+                    if (!this.myInfo?.keypair?.address) {
+                        await this.getUTXOBalances();
+                    }
+                    const myAddr = this.myInfo?.keypair?.address;
+                    if (typeof myAddr !== 'string' || myAddr.length === 0) {
+                        console.warn('Local wallet address unavailable; cannot proceed with swap.');
+                        return;
+                    }
+
+                    if (myAddr === buyerAddr) {
                         console.log('Initiating Buy Swap...');
                         await this.initiateBuySwap(type, tradeInfo, buyer, seller);
-                    } else if (this.myInfo.keypair.address === seller.keypair.address){
+                    } else if (myAddr === sellerAddr) {
                         console.log('Initiating Sell Swap...');
                         await this.initiateSellSwap(type, tradeInfo, buyer, seller);
                     } else {
@@ -151,29 +155,27 @@ class OrderbookSession {
 
         async getUTXOBalances(address) {
             try {
-                const utxos = await this.listUnspent(); // Fetch sunspent transactions
-                console.log('utxos returned 2nd pass in orderbook '+JSON.stringify(utxos))
+                const utxos = await this.listUnspent();
                 let totalBalance = new BigNumber(0);
 
-                for (const utxo of utxos) {
-                    console.log('scanning utxos '+utxo.address+' '+utxo.amount)
-                    if (utxo.address === address){
-                        totalBalance += utxo.amount; // Sum balances for the specific address
-                    } else if (!this.myInfo.keypair.address){
+                for (const utxo of (Array.isArray(utxos) ? utxos : [])) {
+                    const utxoAmt = new BigNumber(utxo.amount);
+                    if (!utxoAmt.isFinite() || utxoAmt.isNegative()) continue;
+                    if (utxo.address === address) {
+                        totalBalance = totalBalance.plus(utxoAmt);
+                    } else if (!this.myInfo.keypair.address) {
                         this.myInfo.keypair.address = utxo.address;
-                        this.myInfo.keypair.pubkey = await this.getPubKeyFromAddress(utxo.address); // Get pubkey for the new address
-                        console.log('logging pubkey ' +this.myInfo.keypair.pubkey+' '+this.myInfo.keypair.address)
-                        totalBalance += utxo.amount;
-                    } else if (address === '' && this.myInfo.keypair.address){
+                        this.myInfo.keypair.pubkey = await this.getPubKeyFromAddress(utxo.address);
+                        totalBalance = totalBalance.plus(utxoAmt);
+                    } else if (address === '' && this.myInfo.keypair.address) {
                         const pubkey = await this.getPubKeyFromAddress(utxo.address);
                         this.myInfo.otherAddrs.push({ address: utxo.address, pubkey: pubkey });
-                        totalBalance += utxo.amount;
+                        totalBalance = totalBalance.plus(utxoAmt);
                     }
                 }
 
-                console.log(`Total UTXO balance for address ${this.myInfo.keypair.address}:`, totalBalance);
-                  
-                return this.myInfo.keypair.address
+                console.log(`Total UTXO balance for address ${this.myInfo.keypair.address}:`, totalBalance.toFixed());
+                return this.myInfo.keypair.address;
             } catch (error) {
                 console.error('Error fetching UTXO balances:', error);
             }
@@ -181,6 +183,10 @@ class OrderbookSession {
 
         listUnspent(...params) {
             return util.promisify(this.client.cmd.bind(this.client, 'listunspent'))(...params);
+        }
+
+        getAddressInfo(address) {
+            return util.promisify(this.client.cmd.bind(this.client, 'getaddressinfo'))(address);
         }
 
         async getPubKeyFromAddress(address) {
